@@ -122,6 +122,16 @@ export const HostelAuthProvider = ({ children }) => {
     return () => clearInterval(timer);
   }, [sessionState.isAuthenticated, sessionState.expiresAt, clearHostelSession]);
 
+  const baseUrl = useMemo(() => {
+    try {
+      return getHostelBaseUrl();
+    } catch {
+      // Defer missing VITE_HOSTEL_API_URL errors to actual Hostel API requests so
+      // Academic routes do not crash at root mount when Hostel env config is absent.
+      return '';
+    }
+  }, []);
+
   const value = useMemo(
     () => ({
       isAuthenticated: sessionState.isAuthenticated,
@@ -129,7 +139,7 @@ export const HostelAuthProvider = ({ children }) => {
       expiresAt: sessionState.expiresAt,
       loggedInAtMs: sessionState.loggedInAtMs,
       sessionNotice: sessionState.sessionNotice,
-      baseUrl: getHostelBaseUrl(),
+      baseUrl,
       hostelApi,
       login,
       logout,
@@ -139,6 +149,7 @@ export const HostelAuthProvider = ({ children }) => {
     }),
     [
       sessionState,
+      baseUrl,
       hostelApi,
       login,
       logout,
