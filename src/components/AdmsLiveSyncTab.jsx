@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { api } from '../utils/api';
+import { useAdaptivePolling } from '../utils/useAdaptivePolling';
 import {
   Radio,
   Power,
@@ -66,38 +67,96 @@ export default function AdmsLiveSyncTab({ showNotification }) {
   const [waTestResult, setWaTestResult] = useState(null);
   const [waTesting, setWaTesting] = useState(false);
 
-  const loadAll = useCallback(async (silent = false) => {
+  const statusDataRef = useRef(null);
+  const lastSubViewKeyRef = useRef('');
+
+  const loadAll = useCallback(async (silent = false, { signal, forceSubView = false } = {}) => {
     if (!silent) setLoading(true);
     try {
-      const st = await api.get('/data-management/adms/status');
-      setStatusData(st);
+      const statusMeta = await api.getWithMeta('/data-management/adms/status', { signal });
+      const st = statusMeta?.data;
+      if (st) {
+        statusDataRef.current = st;
+        setStatusData(st);
+      }
+
+      const subViewKey = `${subView}|${eventDeviceFilter}`;
+      const subViewChanged = subViewKey !== lastSubViewKeyRef.current;
+      // Skip re-fetching list endpoints ONLY when backend guaranteed subview parity via telemetry.subview_digest
+      // and status returned 304 Not Modified without filter/tab changes.
+      const hasSubviewDigest = Boolean(st?.telemetry?.subview_digest);
+      if (silent && !forceSubView && statusMeta?.notModified && hasSubviewDigest && !subViewChanged) {
+        return;
+      }
+      lastSubViewKeyRef.current = subViewKey;
 
       if (subView === 'events') {
         const qs = eventDeviceFilter ? `&device_serial=${encodeURIComponent(eventDeviceFilter)}` : '';
-        const res = await api.get(`/data-management/adms/events?limit=50${qs}`);
+        const res = await api.get(`/data-management/adms/events?limit=50${qs}`, { signal });
         setEvents(res?.events || []);
       } else if (subView === 'exceptions') {
-        const res = await api.get('/data-management/adms/exceptions?limit=50');
+        const res = await api.get('/data-management/adms/exceptions?limit=50', { signal });
         setExceptions(res?.exceptions || []);
       } else if (subView === 'errors') {
-        const res = await api.get('/data-management/adms/errors?limit=50');
+        const res = await api.get('/data-management/adms/errors?limit=50', { signal });
         setErrorsData(res || { receipt_errors: [], excel_errors: [] });
       } else if (subView === 'backlog') {
-        const res = await api.get('/data-management/adms/backlog?limit=50');
+        const res = await api.get('/data-management/adms/backlog?limit=50', { signal });
         setBacklogData(res || { pending_processing: [], pending_excel: [] });
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw err;
+      }
       if (!silent) showNotification('error', `Failed to load ADMS status: ${err.message}`);
+      throw err;
     } finally {
       if (!silent) setLoading(false);
     }
   }, [subView, eventDeviceFilter, showNotification]);
 
+  const computeAdmsPollMs = useCallback(() => {
+    const st = statusDataRef.current;
+    if (!st) return 15000;
+    const recRunning = Boolean(st?.receiver_status?.running);
+    const enabled = Boolean(st?.config?.enabled);
+    const t = st?.telemetry || {};
+    const hasActivity =
+      Number(t.processing_queue || 0) > 0 ||
+      Number(t.pending_excel_updates || 0) > 0 ||
+      Number(t.events_received_last_60s || 0) > 0;
+
+    if ((recRunning || enabled) && hasActivity) {
+      return 5000;
+    }
+    if (recRunning || enabled) {
+      return 15000;
+    }
+    return 180000;
+  }, []);
+
+  const admsPollFetcher = useCallback(
+    ({ signal }) => loadAll(true, { signal }),
+    [loadAll]
+  );
+
+  const { refreshNow: refreshAdmsNow, reschedule: rescheduleAdmsPoll } = useAdaptivePolling({
+    fetcher: admsPollFetcher,
+    getIntervalMs: computeAdmsPollMs,
+    enabled: true,
+    runImmediately: false,
+    pauseWhenHidden: true,
+    baseBackoffMs: 10000,
+    maxBackoffMs: 120000,
+  });
+
   useEffect(() => {
-    loadAll(false);
-    const timer = setInterval(() => loadAll(true), 2500);
-    return () => clearInterval(timer);
+    loadAll(false, { forceSubView: true }).catch(() => {});
   }, [loadAll]);
+
+  useEffect(() => {
+    rescheduleAdmsPoll();
+  }, [statusData?.engine_state, statusData?.receiver_status?.running, statusData?.telemetry?.processing_queue, rescheduleAdmsPoll]);
 
   const devices = useMemo(() => statusData?.devices || [], [statusData]);
   const coverage = statusData?.coverage || {};
@@ -143,9 +202,12 @@ export default function AdmsLiveSyncTab({ showNotification }) {
     setSaving(true);
     try {
       const res = await api.put('/data-management/adms/config', patch);
-      if (res?.status) setStatusData(res.status);
+      if (res?.status) {
+        statusDataRef.current = res.status;
+        setStatusData(res.status);
+      }
       showNotification('success', successMsg);
-      await loadAll(true);
+      await refreshAdmsNow();
     } catch (err) {
       showNotification('error', err.message);
     } finally {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useCallback } from 'react';
 import {
   Chart as ChartJS,
   CategoryScale,
@@ -11,6 +11,7 @@ import {
 import { Bar } from 'react-chartjs-2';
 import { Users, UserX, UserCheck, Activity, AlertTriangle, Loader2 } from 'lucide-react';
 import { api } from '../utils/api';
+import { useAdaptivePolling } from '../utils/useAdaptivePolling';
 
 ChartJS.register(
   CategoryScale,
@@ -26,7 +27,7 @@ export default function DepartmentDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  const fetchDashboardData = async () => {
+  const fetchDashboardData = useCallback(async ({ signal } = {}) => {
     try {
       // Safely read from localStorage using the same key as login
       const rawUser = localStorage.getItem('biosync_department_user');
@@ -52,18 +53,9 @@ export default function DepartmentDashboardPage() {
 
       // Build the request path safely and encode
       const encodedDept = encodeURIComponent(departmentName);
-      const endpoint = `/department/dashboard-summary/${encodedDept}?_=${Date.now()}`;
+      const endpoint = `/department/dashboard-summary/${encodedDept}`;
 
-      // Using the exact shared API utility pattern like Range Report
-      // Since api.get doesn't allow custom options and ngrok blocks browser GET requests
-      // without ngrok-skip-browser-warning, using api.request to bypass ngrok warning page
-      const response = await api.request(endpoint, {
-        method: 'GET',
-        cache: 'no-store',
-        headers: {
-          'ngrok-skip-browser-warning': 'true'
-        }
-      });
+      const response = await api.get(endpoint, { signal });
       
       // Handle the case where ngrok bypass didn't work and it returned HTML (null from api.js)
       if (!response) {
@@ -74,50 +66,26 @@ export default function DepartmentDashboardPage() {
       setError(null);
       return true;
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw err;
+      }
       console.error('Failed to fetch dashboard data:', err);
       setError(err.message || 'Failed to fetch dashboard data.');
-      return false;
+      throw err;
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    let intervalId = null;
-
-    const startPolling = () => {
-      if (intervalId) clearInterval(intervalId);
-      intervalId = setInterval(() => {
-        fetchDashboardData();
-      }, 60000); // 60 seconds
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        fetchDashboardData();
-        startPolling();
-      } else {
-        if (intervalId) {
-          clearInterval(intervalId);
-          intervalId = null;
-        }
-      }
-    };
-
-    // Initial fetch on mount
-    fetchDashboardData().then((success) => {
-      if (success && document.visibilityState === 'visible') {
-        startPolling();
-      }
-    });
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    return () => {
-      if (intervalId) clearInterval(intervalId);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
   }, []);
+
+  const { refreshNow: refreshDeptNow } = useAdaptivePolling({
+    fetcher: fetchDashboardData,
+    getIntervalMs: () => 60000,
+    enabled: true,
+    runImmediately: true,
+    pauseWhenHidden: true,
+    baseBackoffMs: 15000,
+    maxBackoffMs: 120000,
+  });
 
   if (loading && !data) {
     return (
@@ -140,7 +108,7 @@ export default function DepartmentDashboardPage() {
         <button 
           onClick={async () => { 
             setLoading(true); 
-            await fetchDashboardData(); 
+            await refreshDeptNow(); 
           }}
           style={{ marginTop: '1rem', background: '#fff', color: '#000', border: 'none', padding: '0.5rem 1rem', fontWeight: 'bold', cursor: 'pointer', borderRadius: '2px' }}
         >

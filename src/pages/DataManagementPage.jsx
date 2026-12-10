@@ -207,8 +207,8 @@ export default function DataManagementPage() {
       const res = await api.get('/data-management/classes');
       if (res && res.classes) {
         setClasses(res.classes);
-        if (!templateSheet && res.classes.length > 0) {
-          setTemplateSheet(res.classes[0].name);
+        if (res.classes.length > 0) {
+          setTemplateSheet((prev) => prev || res.classes[0].name);
         }
       }
     } catch (err) {
@@ -216,7 +216,7 @@ export default function DataManagementPage() {
     } finally {
       setClassLoading(false);
     }
-  }, [templateSheet]);
+  }, []);
 
   // 4. Backups Loader
   const loadBackups = useCallback(async () => {

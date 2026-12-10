@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { api } from '../utils/api';
+import { useAdaptivePolling } from '../utils/useAdaptivePolling';
 import {
   ShieldCheck,
   ShieldAlert,
@@ -56,7 +57,9 @@ const shortenHash = (hash, len = 8) => {
 };
 
 export default function DataIntegrityPage() {
-  const pollTimerRef = useRef(null);
+  const bootstrapDataRef = useRef(null);
+  const savedRecoveryConfigRef = useRef(null);
+  const configFormRef = useRef(null);
 
   // Bootstrap State
   const [bootstrapData, setBootstrapData] = useState(null);
@@ -147,20 +150,33 @@ export default function DataIntegrityPage() {
   };
 
   // 1. Load Bootstrap Data
-  const loadBootstrap = useCallback(async (isSilent = false) => {
+  const loadBootstrap = useCallback(async (isSilent = false, { signal, forceConfigSync = false } = {}) => {
     try {
       if (!isSilent) setRefreshing(true);
-      const data = await api.get(`/integrity/bootstrap?_=${Date.now()}`);
+      const data = await api.get('/integrity/bootstrap', { signal });
       if (data && typeof data === 'object') {
+        bootstrapDataRef.current = data;
         setBootstrapData(data);
         setLastRefreshedAt(new Date().toLocaleTimeString());
 
-        // Sync config form with loaded recovery config if not dirty
+        // Sync config form with loaded recovery config ONLY if user has no unsaved edits (or after save)
         if (data.recovery?.config) {
-          setConfigForm((prev) => ({
-            ...prev,
-            ...data.recovery.config,
-          }));
+          const incomingCfg = data.recovery.config;
+          const prevSaved = savedRecoveryConfigRef.current;
+          const currentForm = configFormRef.current;
+          const isDirty = Boolean(
+            !forceConfigSync &&
+            prevSaved &&
+            currentForm &&
+            JSON.stringify(prevSaved) !== JSON.stringify(currentForm)
+          );
+          savedRecoveryConfigRef.current = incomingCfg;
+          if (!isDirty) {
+            setConfigForm((prev) => ({
+              ...prev,
+              ...incomingCfg,
+            }));
+          }
         }
 
         // Cache fresh mapping if available
@@ -168,11 +184,16 @@ export default function DataIntegrityPage() {
           setMappingData(data.mapping);
         }
       }
+      return data;
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw err;
+      }
       console.error('Failed to load integrity bootstrap:', err);
       if (!isSilent) {
         showNotification('error', err.message || 'Failed to load integrity bootstrap state.');
       }
+      throw err;
     } finally {
       setInitialLoading(false);
       setRefreshing(false);
@@ -259,7 +280,7 @@ export default function DataIntegrityPage() {
   const fetchMapping = useCallback(async () => {
     setMappingLoading(true);
     try {
-      const res = await api.get(`/integrity/mapping?_=${Date.now()}`);
+      const res = await api.get('/integrity/mapping');
       if (res) {
         setMappingData(res);
       }
@@ -275,7 +296,7 @@ export default function DataIntegrityPage() {
   const fetchAudit = useCallback(async () => {
     setAuditLoading(true);
     try {
-      const res = await api.get(`/integrity/audit?limit=100&_=${Date.now()}`);
+      const res = await api.get('/integrity/audit?limit=100');
       if (res) {
         setAuditLines(Array.isArray(res.lines) ? res.lines : []);
       }
@@ -287,10 +308,59 @@ export default function DataIntegrityPage() {
     }
   }, []);
 
+  // Keep configFormRef synced for dirty detection
+  useEffect(() => {
+    configFormRef.current = configForm;
+  }, [configForm]);
+
+  const computeIntegrityPollMs = useCallback(() => {
+    const bd = bootstrapDataRef.current;
+    const isBusy =
+      bd?.recovery?.active ||
+      ['RUNNING', 'SCANNING', 'RECOVERING_DATE', 'STOPPING'].includes(
+        String(bd?.recovery?.status?.state || '').toUpperCase()
+      ) ||
+      ['SCANNING', 'MAPPING'].includes(
+        String(bd?.integrity?.status?.state || '').toUpperCase()
+      );
+    return isBusy ? 8000 : 180000;
+  }, []);
+
+  const integrityPollFetcher = useCallback(
+    ({ signal }) => loadBootstrap(true, { signal }),
+    [loadBootstrap]
+  );
+
+  const {
+    connectionState,
+    refreshNow: refreshIntegrityNow,
+    reschedule: rescheduleIntegrityPoll,
+  } = useAdaptivePolling({
+    fetcher: integrityPollFetcher,
+    getIntervalMs: computeIntegrityPollMs,
+    enabled: !initialLoading,
+    runImmediately: false,
+    pauseWhenHidden: true,
+    baseBackoffMs: 10000,
+    maxBackoffMs: 120000,
+  });
+
   // Initial Load & Tab Switching
   useEffect(() => {
-    loadBootstrap();
+    loadBootstrap().catch(() => {});
   }, [loadBootstrap]);
+
+  useEffect(() => {
+    if (!initialLoading) {
+      rescheduleIntegrityPoll();
+    }
+  }, [
+    initialLoading,
+    bootstrapData?.recovery?.active,
+    bootstrapData?.recovery?.status?.state,
+    bootstrapData?.integrity?.status?.state,
+    rescheduleIntegrityPoll,
+  ]);
 
   useEffect(() => {
     if (activeTab === 'queue') {
@@ -305,30 +375,6 @@ export default function DataIntegrityPage() {
       fetchAudit();
     }
   }, [activeTab, fetchQueue, fetchArchives, fetchHistory, fetchMapping, fetchAudit]);
-
-  // Periodic Bootstrap Polling (Requirement 19)
-  useEffect(() => {
-    const isBusy =
-      bootstrapData?.recovery?.active ||
-      ['RUNNING', 'SCANNING', 'RECOVERING_DATE', 'STOPPING'].includes(
-        String(bootstrapData?.recovery?.status?.state || '').toUpperCase()
-      ) ||
-      ['SCANNING', 'MAPPING'].includes(
-        String(bootstrapData?.integrity?.status?.state || '').toUpperCase()
-      );
-
-    const pollInterval = isBusy ? 8000 : 20000;
-
-    pollTimerRef.current = setInterval(() => {
-      loadBootstrap(true);
-    }, pollInterval);
-
-    return () => {
-      if (pollTimerRef.current) {
-        clearInterval(pollTimerRef.current);
-      }
-    };
-  }, [bootstrapData, loadBootstrap]);
 
   // Action: Master Toggle Execution
   const executeMasterToggle = async (enable) => {
@@ -437,7 +483,8 @@ export default function DataIntegrityPage() {
 
       const res = await api.put('/integrity/recovery/config', payload);
       showNotification('success', res?.message || 'Recovery manager settings saved.');
-      await loadBootstrap();
+      await loadBootstrap(false, { forceConfigSync: true }).catch(() => {});
+      rescheduleIntegrityPoll();
     } catch (err) {
       console.error('Save config failed:', err);
       showNotification('error', err.message || 'Failed to save recovery configuration.');
@@ -523,12 +570,44 @@ export default function DataIntegrityPage() {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
-          {lastRefreshedAt && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', background: '#141414', border: '1px solid #222', padding: '0.45rem 0.85rem', borderRadius: '2px' }}>
-              <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: masterEnabled ? '#4ade80' : '#888', boxShadow: masterEnabled ? '0 0 8px #4ade80' : 'none' }}></span>
-              <span style={{ fontSize: '0.65rem', color: '#888', fontWeight: '700', letterSpacing: '0.05em' }}>
-                SYNC: {lastRefreshedAt}
+          {(lastRefreshedAt || connectionState.isStale) && (
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              background: connectionState.isStale ? '#221515' : '#141414',
+              border: `1px solid ${connectionState.isStale ? '#7f1d1d' : '#222'}`,
+              padding: '0.45rem 0.85rem',
+              borderRadius: '2px'
+            }}>
+              <span style={{
+                width: '6px',
+                height: '6px',
+                borderRadius: '50%',
+                background: connectionState.isStale ? '#f87171' : (masterEnabled ? '#4ade80' : '#888'),
+                boxShadow: !connectionState.isStale && masterEnabled ? '0 0 8px #4ade80' : 'none'
+              }}></span>
+              <span style={{ fontSize: '0.65rem', color: connectionState.isStale ? '#fca5a5' : '#888', fontWeight: '700', letterSpacing: '0.05em' }}>
+                {connectionState.isStale
+                  ? `CONNECTION LOST — STALE DATA (${lastRefreshedAt || 'N/A'})`
+                  : `SYNC: ${lastRefreshedAt}`}
               </span>
+              <button
+                type="button"
+                onClick={() => refreshIntegrityNow()}
+                title="Refresh integrity status"
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: '#aaa',
+                  cursor: 'pointer',
+                  padding: '0 0 0 0.25rem',
+                  display: 'inline-flex',
+                  alignItems: 'center'
+                }}
+              >
+                <RefreshCw size={11} />
+              </button>
             </div>
           )}
 

@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { api } from '../utils/api';
+import { useAdaptivePolling } from '../utils/useAdaptivePolling';
 import {
   Network,
   Search,
@@ -91,10 +92,10 @@ export default function DeviceManagementPage() {
   };
 
   // Fetch Devices and Runtime/Revision Status
-  const fetchDevices = async (silent = false) => {
+  const fetchDevices = useCallback(async (silent = false, { signal } = {}) => {
     try {
       if (!silent) setLoading(true);
-      const data = await api.get(`/devices?_=${Date.now()}`);
+      const data = await api.get('/devices', { signal });
       if (data && typeof data === 'object') {
         const nextDevices = Array.isArray(data.devices) ? data.devices : [];
         const nextPending = Array.isArray(data.pending_cleanup)
@@ -143,18 +144,24 @@ export default function DeviceManagementPage() {
       }
       return null;
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        if (signal?.aborted) throw err;
+        return null;
+      }
       console.error('Failed to load biometric devices:', err);
-      showNotification('error', err.message || 'Unable to load biometric device registry.');
+      if (!silent) {
+        showNotification('error', err.message || 'Unable to load biometric device registry.');
+      }
       return null;
     } finally {
       if (!silent) setLoading(false);
     }
-  };
+  }, []);
 
   // Fetch Class Sheets for mapping
-  const fetchClassSheets = async () => {
+  const fetchClassSheets = useCallback(async () => {
     try {
-      const data = await api.get(`/devices/class-sheets?_=${Date.now()}`);
+      const data = await api.get('/devices/class-sheets');
       if (data && Array.isArray(data.sheets)) {
         setClassSheets(data.sheets);
       }
@@ -162,12 +169,12 @@ export default function DeviceManagementPage() {
       console.error('Failed to load class sheets:', err);
       showNotification('error', err.message || 'Unable to load available class mappings.');
     }
-  };
+  }, []);
 
   useEffect(() => {
     fetchDevices();
     fetchClassSheets();
-  }, []);
+  }, [fetchDevices, fetchClassSheets]);
 
   // Poll cleanly while background cleanup is pending so completion updates promptly
   const hasPendingDeletions = useMemo(
@@ -175,14 +182,20 @@ export default function DeviceManagementPage() {
     [pendingCleanup, devices]
   );
 
-  useEffect(() => {
-    if (!hasPendingDeletions) return undefined;
-    const timer = setInterval(() => {
-      fetchDevices(true);
-    }, 2000);
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasPendingDeletions]);
+  const devicePollFetcher = useCallback(
+    ({ signal }) => fetchDevices(true, { signal }),
+    [fetchDevices]
+  );
+
+  useAdaptivePolling({
+    fetcher: devicePollFetcher,
+    getIntervalMs: () => 3000,
+    enabled: hasPendingDeletions,
+    runImmediately: false,
+    pauseWhenHidden: true,
+    baseBackoffMs: 5000,
+    maxBackoffMs: 30000,
+  });
 
   // Filtered devices based on search query
   const filteredDevices = useMemo(() => {

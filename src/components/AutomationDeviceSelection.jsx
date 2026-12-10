@@ -162,7 +162,7 @@ export default function AutomationDeviceSelection({
 
     if (status === 404) {
       try {
-        const cap = await api.get(`/system/capabilities?_=${Date.now()}`);
+        const cap = await api.get('/system/capabilities');
         if (!cap?.capabilities?.automation_device_scope) {
           return {
             state: SCOPE_LOAD_STATES.VERSION_MISMATCH,
@@ -200,7 +200,7 @@ export default function AutomationDeviceSelection({
         setLoadStatus(SCOPE_LOAD_STATES.LOADING);
       }
 
-      const res = await api.get(`/automation/device-scope/devices?_=${Date.now()}`);
+      const res = await api.get('/automation/device-scope/devices');
       if (res && typeof res === 'object' && Array.isArray(res.devices)) {
         const nextSaved = normalizeScopeFromResponse(res);
         setDevices(res.devices);

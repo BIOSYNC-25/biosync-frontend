@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState } from 'react';
+import { api } from './api';
 
 const AuthContext = createContext(null);
 
@@ -12,6 +13,7 @@ export const AuthProvider = ({ children }) => {
   );
 
   const login = (role) => {
+    api.clearCache();
     setIsAuthenticated(true);
     setUserRole(role);
     localStorage.setItem('biosync_auth', 'true');
@@ -19,6 +21,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   const logout = () => {
+    api.clearCache();
     setIsAuthenticated(false);
     setUserRole(null);
     localStorage.removeItem('biosync_auth');

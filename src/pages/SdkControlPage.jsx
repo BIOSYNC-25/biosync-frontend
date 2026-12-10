@@ -1,10 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { api } from '../utils/api';
+import { useAdaptivePolling } from '../utils/useAdaptivePolling';
 import { Play, Save, Settings2, RefreshCw, Terminal, Cpu } from 'lucide-react';
 
 export default function SdkControlPage() {
-  const pollIntervalRef = useRef(null);
-  const pollingEndTimeRef = useRef(null);
+  const pollStartedAtRef = useRef(null);
+  const sdkWasActiveRef = useRef(false);
   const previousRunRef = useRef(null);
   const [sdkConfig, setSdkConfig] = useState({
     TARGET_DEVICES: null,
@@ -31,52 +32,31 @@ export default function SdkControlPage() {
     last_run: null
   });
   const [statusLoading, setStatusLoading] = useState(true);
+  const [bootstrapConfirmed, setBootstrapConfirmed] = useState(true);
 
-  useEffect(() => {
-    fetchSdkBootstrap();
-    
-    return () => {
-      if (pollIntervalRef.current) {
-        clearInterval(pollIntervalRef.current);
-      }
-    };
+  const showMessage = useCallback((type, text) => {
+    setMessage({ type, text });
+    setTimeout(() => setMessage({ type: '', text: '' }), 4000);
   }, []);
 
-  const fetchSdkLastStatus = async (silent = false) => {
+  const fetchSdkLastStatus = useCallback(async (silent = false, { signal } = {}) => {
     try {
       if (!silent) setStatusLoading(true);
-      const data = await api.request(`/sdk/last-status?_=${Date.now()}`, {
-        method: 'GET',
-        cache: 'no-store',
-        headers: {
-          'ngrok-skip-browser-warning': 'true'
-        }
-      });
-      
-      console.log('full /sdk/last-status response:', data);
-      
+      const data = await api.get('/sdk/last-status', { signal });
+
       if (data && typeof data === 'object') {
+        if (data.sdk_pull_active) {
+          sdkWasActiveRef.current = true;
+        }
         if (Array.isArray(data.offline_devices)) {
-          console.log('sdkStatus.last_run:', data.last_run);
-          console.log('offline_devices:', data.offline_devices);
-          console.log('error_devices:', data.error_devices);
-          console.log('no_log_devices:', data.no_log_devices);
-          
-          if (previousRunRef.current && data.last_run === previousRunRef.current) {
-            console.log('Ignoring stale old run data during active poll...', previousRunRef.current);
+          const isNewRun = Boolean(data.last_run && data.last_run !== previousRunRef.current);
+          if (previousRunRef.current && data.last_run === previousRunRef.current && data.sdk_pull_active) {
             return;
           }
-          
+
           if (data.last_run) {
             previousRunRef.current = data.last_run;
           }
-          
-          const combined = Array.from(new Set([
-            ...(data.offline_devices || []),
-            ...(data.error_devices || []),
-            ...(data.partially_updated_devices || [])
-          ]));
-          console.log('final combinedIssueDevices:', combined);
 
           setSdkStatus({
             successful_devices: data.successful_devices || [],
@@ -92,35 +72,51 @@ export default function SdkControlPage() {
             execution_summary: data.execution_summary || null,
             last_run: data.last_run || null
           });
-          
+
           setStatusLoading(false);
+
+          const elapsedMs = pollStartedAtRef.current ? Date.now() - pollStartedAtRef.current : 0;
+          const finishedObservedRun = !data.sdk_pull_active && (isNewRun || sdkWasActiveRef.current);
+          const startupGraceTimedOut =
+            !data.sdk_pull_active &&
+            !sdkWasActiveRef.current &&
+            !isNewRun &&
+            elapsedMs >= 30000;
+          if (finishedObservedRun) {
+            pollStartedAtRef.current = null;
+            sdkWasActiveRef.current = false;
+            setRunning(false);
+          } else if (startupGraceTimedOut) {
+            pollStartedAtRef.current = null;
+            sdkWasActiveRef.current = false;
+            setRunning(false);
+            showMessage('error', 'SDK pull status unconfirmed after 30s (no active lock or new completion observed). Refresh to check.');
+          }
         }
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        throw err;
+      }
       console.error('Failed to load SDK last status:', err);
       if (!silent) setStatusLoading(false);
+      throw err;
     }
-  };
+  }, []);
 
-  const fetchSdkBootstrap = async () => {
+  const fetchSdkBootstrap = useCallback(async () => {
     try {
       setLoading(true);
       setStatusLoading(true);
-      const data = await api.request(`/sdk/bootstrap?_=${Date.now()}`, {
-        method: 'GET',
-        cache: 'no-store',
-        headers: {
-          'ngrok-skip-browser-warning': 'true'
-        }
-      });
-      
+      const data = await api.get('/sdk/bootstrap');
+
       if (data && typeof data === 'object') {
         if (data.config) {
           setSdkConfig((prev) => ({
             ...prev,
             ...data.config
           }));
-          
+
           const devices = data.config.TARGET_DEVICES !== undefined ? data.config.TARGET_DEVICES : data.config.TARGET_DEVICE;
           if (devices === null) {
             setTargetDevicesText('null');
@@ -130,11 +126,9 @@ export default function SdkControlPage() {
             setTargetDevicesText(devices ? JSON.stringify(devices) : 'null');
           }
         }
-        
+
         if (data.status && Array.isArray(data.status.offline_devices)) {
-          if (previousRunRef.current) {
-            console.log('Ignoring bootstrap status to prevent overwrite of active run data.');
-          } else {
+          if (!previousRunRef.current) {
             if (data.status.last_run) previousRunRef.current = data.status.last_run;
             setSdkStatus({
               successful_devices: data.status.successful_devices || [],
@@ -151,27 +145,51 @@ export default function SdkControlPage() {
               last_run: data.status.last_run || null
             });
           }
+          if (data.status.sdk_pull_active) {
+            sdkWasActiveRef.current = true;
+            pollStartedAtRef.current = Date.now();
+            setRunning(true);
+          }
         }
+        setBootstrapConfirmed(true);
       }
     } catch (err) {
       console.error('Failed to load SDK bootstrap:', err);
-      showMessage('error', 'Failed to load configuration. Using defaults.');
+      setBootstrapConfirmed(false);
+      showMessage('error', 'Failed to confirm SDK configuration from backend.');
     } finally {
       setLoading(false);
       setStatusLoading(false);
     }
-  };
+  }, [showMessage]);
 
-  const showMessage = (type, text) => {
-    setMessage({ type, text });
-    setTimeout(() => setMessage({ type: '', text: '' }), 4000);
-  };
+  useEffect(() => {
+    fetchSdkBootstrap();
+  }, [fetchSdkBootstrap]);
+
+  const sdkPollFetcher = useCallback(
+    ({ signal }) => fetchSdkLastStatus(true, { signal }),
+    [fetchSdkLastStatus]
+  );
+
+  const { connectionState: sdkConnectionState, refreshNow: refreshSdkNow } = useAdaptivePolling({
+    fetcher: sdkPollFetcher,
+    getIntervalMs: () => {
+      const elapsed = pollStartedAtRef.current ? Date.now() - pollStartedAtRef.current : 0;
+      return elapsed > 120000 ? 5000 : 3000;
+    },
+    enabled: running,
+    runImmediately: true,
+    pauseWhenHidden: true,
+    baseBackoffMs: 5000,
+    maxBackoffMs: 30000,
+  });
 
   const handleSaveSettings = async () => {
     try {
       let parsedValue = null;
       const textVal = targetDevicesText.trim();
-      
+
       if (textVal && textVal.toLowerCase() !== 'null') {
         try {
           parsedValue = JSON.parse(textVal);
@@ -187,16 +205,9 @@ export default function SdkControlPage() {
         AUTO_CLEAR_LOGS: sdkConfig.AUTO_CLEAR_LOGS,
         FETCH_DATE: sdkConfig.FETCH_DATE
       };
-      
-      await api.request('/sdk/config', {
-        method: 'PUT',
-        cache: 'no-store',
-        headers: {
-          'ngrok-skip-browser-warning': 'true'
-        },
-        body: JSON.stringify(payload)
-      });
-      
+
+      await api.put('/sdk/config', payload);
+      setBootstrapConfirmed(true);
       showMessage('success', 'CONFIGURATION PARAMETERS UPDATED');
     } catch (err) {
       showMessage('error', err.message || 'Failed to save settings');
@@ -205,57 +216,8 @@ export default function SdkControlPage() {
     }
   };
 
-  const startPolling = () => {
-    if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-    
-    pollIntervalRef.current = setInterval(() => {
-      if (pollingEndTimeRef.current && Date.now() >= pollingEndTimeRef.current) {
-        clearInterval(pollIntervalRef.current);
-        pollIntervalRef.current = null;
-        pollingEndTimeRef.current = null;
-        setRunning(false);
-        return;
-      }
-      fetchSdkLastStatus(true);
-    }, 2000); // 2 seconds
-  };
-
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        if (pollingEndTimeRef.current && Date.now() < pollingEndTimeRef.current) {
-          fetchSdkLastStatus(true);
-          startPolling();
-        } else if (pollingEndTimeRef.current && Date.now() >= pollingEndTimeRef.current) {
-          setRunning(false);
-          pollingEndTimeRef.current = null;
-          if (pollIntervalRef.current) {
-            clearInterval(pollIntervalRef.current);
-            pollIntervalRef.current = null;
-          }
-        }
-      } else {
-        if (pollIntervalRef.current) {
-          clearInterval(pollIntervalRef.current);
-          pollIntervalRef.current = null;
-        }
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-    };
-  }, []);
-
   const handleRunPull = async () => {
     try {
-      if (pollIntervalRef.current) {
-        clearInterval(pollIntervalRef.current);
-        pollIntervalRef.current = null;
-      }
-      
       setSdkStatus({
         successful_devices: [],
         offline_devices: [],
@@ -270,31 +232,19 @@ export default function SdkControlPage() {
         execution_summary: null,
         last_run: null
       });
-      
+
       setRunning(true);
       setStatusLoading(true);
-      
-      const res = await api.request('/run/sdk_pull', {
-        method: 'POST',
-        cache: 'no-store',
-        headers: {
-          'ngrok-skip-browser-warning': 'true'
-        },
-        body: JSON.stringify({ run: true })
-      });
-      
+      sdkWasActiveRef.current = false;
+      pollStartedAtRef.current = Date.now();
+
+      await api.post('/run/sdk_pull', { run: true });
+
       showMessage('success', 'SDK TELEMETRY PULL INITIALIZED');
-      
-      // 30 seconds active polling window
-      pollingEndTimeRef.current = Date.now() + 30000;
-      
-      // Initial fetch immediately once
-      fetchSdkLastStatus(true);
-      
-      startPolling();
-      
+      refreshSdkNow();
     } catch (err) {
       showMessage('error', err.message || 'Failed to trigger SDK Pull');
+      pollStartedAtRef.current = null;
       setRunning(false);
     }
   };
@@ -327,6 +277,45 @@ export default function SdkControlPage() {
   return (
     <div style={{ maxWidth: '900px', margin: '0 auto' }}>
       
+      {/* Unconfirmed Backend Config / Stale Warning */}
+      {(!bootstrapConfirmed || sdkConnectionState.isStale) && (
+        <div style={{
+          padding: '0.85rem 1.25rem',
+          marginBottom: '1.5rem',
+          background: '#221810',
+          borderLeft: '3px solid #f59e0b',
+          color: '#fde68a',
+          fontSize: '0.72rem',
+          fontWeight: '700',
+          letterSpacing: '0.04em',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '1rem'
+        }}>
+          <span>
+            {!bootstrapConfirmed
+              ? 'UNABLE TO CONFIRM SDK CONFIGURATION FROM BACKEND. DISPLAYED VALUES ARE UNCONFIRMED DEFAULTS.'
+              : 'BACKEND CONNECTION INTERRUPTED — RETRYING AUTOMATICALLY WITH LAST VERIFIED TELEMETRY.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => (!bootstrapConfirmed ? fetchSdkBootstrap() : refreshSdkNow())}
+            style={{
+              background: '#141414',
+              border: '1px solid #555',
+              color: '#fff',
+              padding: '0.35rem 0.7rem',
+              fontSize: '0.65rem',
+              fontWeight: '800',
+              cursor: 'pointer'
+            }}
+          >
+            RETRY
+          </button>
+        </div>
+      )}
+
       {/* Status Alert Area */}
       {message.text && (
         <div style={{

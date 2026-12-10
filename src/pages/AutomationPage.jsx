@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { api } from '../utils/api';
+import { useAdaptivePolling } from '../utils/useAdaptivePolling';
 import AutomationDeviceSelection from '../components/AutomationDeviceSelection';
 import AutomationExecutionResults from '../components/AutomationExecutionResults';
 import {
@@ -94,8 +95,86 @@ const getHealthLabel = (status) => {
   return hState || 'HEALTHY';
 };
 
+const DAY_CODES_BY_JS_DAY = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+
+const parseBackendTimestampMs = (value) => {
+  if (!value) return null;
+  const normalized = String(value).trim().replace(' ', 'T');
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+const computeAutomationPollIntervalMs = (statusData, savedConfig, nowMs = Date.now()) => {
+  const state = String(statusData?.state || 'IDLE').toUpperCase();
+  if (state === 'RUNNING') {
+    return 5000;
+  }
+
+  // Catch-up run boundary awareness (within [-20s, +180s])
+  const catchupMs = parseBackendTimestampMs(statusData?.catchup_due_at);
+  if (catchupMs !== null) {
+    const diff = catchupMs - nowMs;
+    if (diff > 0 && diff <= 180000) {
+      return Math.max(5000, Math.min(180000, diff + 1500));
+    }
+    if (diff <= 0 && diff >= -20000) {
+      return 5000;
+    }
+  }
+
+  if (state === 'RECOVERY_WAIT') {
+    const nextCheckMs = parseBackendTimestampMs(statusData?.next_check_at);
+    if (nextCheckMs !== null) {
+      const diff = nextCheckMs - nowMs;
+      if (diff > 0 && diff <= 60000) {
+        return Math.max(5000, Math.min(60000, diff + 1500));
+      }
+      if (diff <= 0 && diff >= -20000) {
+        return 5000;
+      }
+    }
+    return 60000;
+  }
+
+  // Scheduled execution detection: wake up promptly around expected run_times
+  if (savedConfig?.automation_enabled && Array.isArray(savedConfig.run_times) && savedConfig.run_times.length > 0) {
+    const allowedDays = new Set(Array.isArray(savedConfig.run_days) ? savedConfig.run_days : []);
+    const ranToday = new Set(Array.isArray(statusData?.scheduled_runs_today) ? statusData.scheduled_runs_today : []);
+    let nearestFutureMs = null;
+
+    for (let dayOffset = 0; dayOffset <= 1; dayOffset++) {
+      const refDate = new Date(nowMs + dayOffset * 86400000);
+      const dayCode = DAY_CODES_BY_JS_DAY[refDate.getDay()];
+      if (!allowedDays.has(dayCode)) continue;
+
+      for (const slot of savedConfig.run_times) {
+        const match = /^(\d{2}):(\d{2})$/.exec(String(slot || '').trim());
+        if (!match) continue;
+        const slotDate = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate(), Number(match[1]), Number(match[2]), 0, 0);
+        const diff = slotDate.getTime() - nowMs;
+
+        // If today's slot just fired within last 20s and isn't recorded yet, check quickly
+        if (dayOffset === 0 && diff <= 0 && diff >= -20000 && !ranToday.has(slot)) {
+          return 5000;
+        }
+        if (diff > 0 && (nearestFutureMs === null || diff < nearestFutureMs)) {
+          nearestFutureMs = diff;
+        }
+      }
+    }
+
+    if (nearestFutureMs !== null && nearestFutureMs <= 180000) {
+      return Math.max(5000, Math.min(180000, nearestFutureMs + 1500));
+    }
+  }
+
+  return 180000;
+};
+
 export default function AutomationPage() {
-  const pollTimerRef = useRef(null);
+  const statusDataRef = useRef(DEFAULT_STATUS_DATA);
+  const savedConfigRef = useRef(null);
+  const bootstrapConfirmedRef = useRef(false);
 
   // Editable local form state (Section 1 & 2)
   const [configForm, setConfigForm] = useState({
@@ -124,19 +203,20 @@ export default function AutomationPage() {
   const [initialScopeData, setInitialScopeData] = useState(null);
   const [bootstrapCapabilities, setBootstrapCapabilities] = useState(null);
   const [bootstrapScopeError, setBootstrapScopeError] = useState('');
+  const [bootstrapConfirmed, setBootstrapConfirmed] = useState(false);
 
-  const showNotification = (type, text) => {
+  const showNotification = useCallback((type, text) => {
     setNotification({ type, text });
     setTimeout(() => {
       setNotification((curr) => (curr.text === text ? { type: '', text: '' } : curr));
     }, 5000);
-  };
+  }, []);
 
-  // Initial Bootstrap loading
-  const loadBootstrap = async () => {
+  // Initial Bootstrap loading (no duplicate immediate status poll after completion)
+  const loadBootstrap = useCallback(async ({ silent = false } = {}) => {
     try {
-      setInitialLoading(true);
-      const data = await api.get(`/automation/bootstrap?_=${Date.now()}`);
+      if (!silent) setInitialLoading(true);
+      const data = await api.get('/automation/bootstrap');
       if (data && typeof data === 'object') {
         if (data.config) {
           const loadedRunTimes = Array.isArray(data.config.run_times) && data.config.run_times.length > 0
@@ -156,9 +236,12 @@ export default function AutomationPage() {
           };
           setConfigForm(nextSavedConfig);
           setSavedConfig(nextSavedConfig);
+          savedConfigRef.current = nextSavedConfig;
         }
         if (data.status && typeof data.status === 'object') {
-          setStatusData({ ...DEFAULT_STATUS_DATA, ...data.status });
+          const nextStatus = { ...DEFAULT_STATUS_DATA, ...data.status };
+          statusDataRef.current = nextStatus;
+          setStatusData(nextStatus);
           setLastRefreshedAt(new Date().toLocaleTimeString());
         }
         if (data.capabilities && typeof data.capabilities === 'object') {
@@ -172,60 +255,67 @@ export default function AutomationPage() {
         } else if (data.device_scope && data.device_scope.error) {
           setBootstrapScopeError(String(data.device_scope.error));
         }
+        bootstrapConfirmedRef.current = true;
+        setBootstrapConfirmed(true);
       }
     } catch (err) {
       console.error('Failed to load automation bootstrap:', err);
-      showNotification('error', err.message || 'Failed to load initial automation settings.');
+      bootstrapConfirmedRef.current = false;
+      setBootstrapConfirmed(false);
+      if (!silent) {
+        showNotification('error', err.message || 'Failed to load initial automation settings.');
+      }
     } finally {
-      setInitialLoading(false);
+      if (!silent) setInitialLoading(false);
     }
-  };
+  }, [showNotification]);
 
   // Periodic Status Polling (does NOT overwrite unsaved form config)
-  const pollStatus = async () => {
-    try {
-      const data = await api.get(`/automation/status?_=${Date.now()}`);
-      if (data && typeof data === 'object') {
-        setStatusData({ ...DEFAULT_STATUS_DATA, ...data });
-        setLastRefreshedAt(new Date().toLocaleTimeString());
-      }
-    } catch (err) {
-      console.warn('Status refresh warning:', err);
+  const pollStatusFetcher = useCallback(async ({ signal } = {}) => {
+    const res = await api.getWithMeta('/automation/status', { signal });
+    const data = res?.data;
+    if (data && typeof data === 'object') {
+      const nextStatus = { ...DEFAULT_STATUS_DATA, ...data };
+      statusDataRef.current = nextStatus;
+      setStatusData(nextStatus);
+      setLastRefreshedAt(new Date().toLocaleTimeString());
     }
-  };
+    if (!bootstrapConfirmedRef.current) {
+      await loadBootstrap({ silent: true });
+    }
+    return data;
+  }, [loadBootstrap]);
+
+  const {
+    connectionState,
+    refreshNow: refreshStatusNow,
+    reschedule: rescheduleStatusPoll,
+  } = useAdaptivePolling({
+    fetcher: pollStatusFetcher,
+    getIntervalMs: () => computeAutomationPollIntervalMs(statusDataRef.current, savedConfigRef.current),
+    enabled: !initialLoading,
+    runImmediately: false,
+    pauseWhenHidden: true,
+    baseBackoffMs: 10000,
+    maxBackoffMs: 120000,
+  });
 
   useEffect(() => {
     loadBootstrap();
+  }, [loadBootstrap]);
 
-    // Start background status refresh (every 3.5 seconds)
-    pollTimerRef.current = setInterval(() => {
-      pollStatus();
-    }, 3500);
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        pollStatus();
-        if (!pollTimerRef.current) {
-          pollTimerRef.current = setInterval(pollStatus, 3500);
-        }
-      } else {
-        if (pollTimerRef.current) {
-          clearInterval(pollTimerRef.current);
-          pollTimerRef.current = null;
-        }
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    return () => {
-      if (pollTimerRef.current) {
-        clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, []);
+  useEffect(() => {
+    statusDataRef.current = statusData;
+    savedConfigRef.current = savedConfig;
+    if (!initialLoading) {
+      rescheduleStatusPoll();
+    }
+  }, [
+    initialLoading,
+    statusData,
+    savedConfig,
+    rescheduleStatusPoll,
+  ]);
 
   // Multi-Run Times Editor Handlers
   const handleUpdateTime = (index, value) => {
@@ -391,6 +481,7 @@ export default function AutomationPage() {
         };
         setConfigForm(savedNext);
         setSavedConfig(savedNext);
+        savedConfigRef.current = savedNext;
       } else {
         setConfigForm((prev) => ({
           ...prev,
@@ -398,8 +489,10 @@ export default function AutomationPage() {
           run_time: sortedRunTimes[0],
         }));
         setSavedConfig(payload);
+        savedConfigRef.current = payload;
       }
       showNotification('success', 'AUTOMATION CONFIGURATION PARAMETERS SAVED');
+      await refreshStatusNow();
     } catch (err) {
       showNotification('error', err.message || 'FAILED TO SAVE AUTOMATION SETTINGS');
     } finally {
@@ -415,7 +508,7 @@ export default function AutomationPage() {
       setRunningNow(true);
       const res = await api.post('/automation/run-now');
       showNotification('success', res?.message || 'AUTOMATION CYCLE INITIALIZED');
-      await pollStatus();
+      await refreshStatusNow();
     } catch (err) {
       showNotification('error', err.message || 'FAILED TO INITIATE AUTOMATION CYCLE');
     } finally {
@@ -432,7 +525,7 @@ export default function AutomationPage() {
       const res = await api.post('/automation/stop');
       showNotification('info', res?.message || 'SAFE STOP INSTRUCTION TRANSMITTED');
       setShowStopModal(false);
-      await pollStatus();
+      await refreshStatusNow();
     } catch (err) {
       showNotification('error', err.message || 'FAILED TO TRANSMIT STOP COMMAND');
     } finally {
@@ -503,15 +596,70 @@ export default function AutomationPage() {
           </p>
         </div>
 
-        {lastRefreshedAt && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', background: '#141414', border: '1px solid #222', padding: '0.4rem 0.75rem', borderRadius: '2px' }}>
-            <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: isRunning ? '#60a5fa' : '#4ade80', boxShadow: isRunning ? '0 0 8px #60a5fa' : 'none' }}></span>
-            <span style={{ fontSize: '0.65rem', color: '#888', fontWeight: '700', letterSpacing: '0.05em' }}>
-              TELEMETRY: {lastRefreshedAt}
-            </span>
+        {(lastRefreshedAt || connectionState.isStale) && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              background: connectionState.isStale ? '#221515' : '#141414',
+              border: `1px solid ${connectionState.isStale ? '#7f1d1d' : '#222'}`,
+              padding: '0.4rem 0.75rem',
+              borderRadius: '2px'
+            }}>
+              <span style={{
+                width: '6px',
+                height: '6px',
+                borderRadius: '50%',
+                background: connectionState.isStale ? '#f87171' : (isRunning ? '#60a5fa' : '#4ade80'),
+                boxShadow: !connectionState.isStale && isRunning ? '0 0 8px #60a5fa' : 'none'
+              }}></span>
+              <span style={{ fontSize: '0.65rem', color: connectionState.isStale ? '#fca5a5' : '#888', fontWeight: '700', letterSpacing: '0.05em' }}>
+                {connectionState.isStale
+                  ? `CONNECTION LOST — SHOWING LAST VERIFIED TELEMETRY (${lastRefreshedAt || 'UNCONFIRMED'})`
+                  : `TELEMETRY: ${lastRefreshedAt}`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => refreshStatusNow()}
+              title="Refresh live automation status"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.35rem',
+                background: '#141414',
+                border: '1px solid #333',
+                color: '#ccc',
+                padding: '0.4rem 0.65rem',
+                borderRadius: '2px',
+                fontSize: '0.65rem',
+                fontWeight: '800',
+                letterSpacing: '0.05em',
+                cursor: 'pointer'
+              }}
+            >
+              <RefreshCw size={12} />
+              REFRESH
+            </button>
           </div>
         )}
       </div>
+
+      {!bootstrapConfirmed && (
+        <div style={{
+          padding: '0.85rem 1.25rem',
+          background: '#221810',
+          borderLeft: '3px solid #f59e0b',
+          color: '#fde68a',
+          fontSize: '0.72rem',
+          fontWeight: '700',
+          letterSpacing: '0.04em',
+          borderRadius: '2px'
+        }}>
+          UNABLE TO CONFIRM BACKEND AUTOMATION CONFIGURATION. DISPLAYED FORM VALUES ARE UNCONFIRMED DEFAULTS UNTIL CONNECTION IS RESTORED.
+        </div>
+      )}
 
       {/* Feedback Notification Alert */}
       {notification.text && (
@@ -1006,7 +1154,7 @@ export default function AutomationPage() {
         bootstrapCapabilities={bootstrapCapabilities}
         statusData={statusData}
         onNotify={showNotification}
-        onScopeSaved={() => pollStatus()}
+        onScopeSaved={() => refreshStatusNow()}
       />
 
       {/* SECTION 2 — OFFLINE DEVICE RECOVERY */}
