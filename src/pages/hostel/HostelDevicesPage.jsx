@@ -9,6 +9,8 @@ import {
   RefreshCw,
   Search,
   Server,
+  ShieldCheck,
+  ShieldOff,
   Trash2,
   Wifi,
   WifiOff,
@@ -57,6 +59,8 @@ export default function HostelDevicesPage() {
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteError, setDeleteError] = useState('');
   const [deleting, setDeleting] = useState(false);
+  const [authorizingId, setAuthorizingId] = useState(null);
+  const [batchAuthorizing, setBatchAuthorizing] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -292,6 +296,51 @@ export default function HostelDevicesPage() {
     }
   };
 
+  const handleToggleEndpointAuth = async (dev) => {
+    if (authorizingId) return;
+    setAuthorizingId(dev.id);
+    setError(null);
+    setNotice('');
+    try {
+      const isCurrentlyAuth = Boolean(dev?.endpoint_authorization?.is_authorized);
+      if (isCurrentlyAuth) {
+        await hostelApi.post(`/api/devices/${encodeURIComponent(dev.id)}/revoke-authorization`, {});
+        setNotice(`Revoked hardware endpoint authorization for '${dev.name}'.`);
+      } else {
+        await hostelApi.post(`/api/devices/${encodeURIComponent(dev.id)}/authorize`, {
+          allowed_operation: 'JOB_EXECUTION',
+          verify_reachability: false,
+          notes: 'Approved for operational SDK retrieval via Device Management',
+        });
+        setNotice(`Authorized endpoint '${dev.name}' (${dev.ip_address}:${dev.port}) for SDK execution.`);
+      }
+      await loadData();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setAuthorizingId(null);
+    }
+  };
+
+  const handleAuthorizeAllEligible = async () => {
+    if (batchAuthorizing) return;
+    setBatchAuthorizing(true);
+    setError(null);
+    setNotice('');
+    try {
+      const res = await hostelApi.post('/api/devices/authorize-verified', {
+        verify_reachability: false,
+        notes: 'Batch approved eligible hostel terminals via Device Management',
+      });
+      setNotice(`Endpoint authorization updated: ${res.authorized_count} eligible device(s) authorized for SDK execution.`);
+      await loadData();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBatchAuthorizing(false);
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       {/* Header matching BIOSYNC Device Management layout */}
@@ -372,6 +421,29 @@ export default function HostelDevicesPage() {
             <Server size={14} color="#888" />
             <span>{devices.length} REGISTERED DEVICES</span>
           </div>
+          <button
+            type="button"
+            onClick={handleAuthorizeAllEligible}
+            disabled={loading || batchAuthorizing}
+            title="Authorize all active eligible devices on approved subnets for routine SDK pulls"
+            style={{
+              padding: '0.48rem 0.85rem',
+              background: '#141414',
+              border: '1px solid #2c4a35',
+              color: '#86efac',
+              borderRadius: '2px',
+              cursor: batchAuthorizing ? 'wait' : 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.35rem',
+              fontSize: '0.72rem',
+              fontWeight: 800,
+              letterSpacing: '0.04em',
+            }}
+          >
+            <ShieldCheck size={14} />
+            <span>{batchAuthorizing ? 'AUTHORIZING...' : 'AUTHORIZE ELIGIBLE'}</span>
+          </button>
           <button
             type="button"
             onClick={loadData}
@@ -558,9 +630,30 @@ export default function HostelDevicesPage() {
                     </span>
                   </td>
                   <td style={{ padding: '0.85rem 1rem' }}>
-                    <HostelBadge tone={dev.connectivity_status === 'ONLINE' ? 'success' : 'neutral'}>
-                      {dev.connectivity_status || 'NOT_TESTED'}
-                    </HostelBadge>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', alignItems: 'flex-start' }}>
+                      <HostelBadge tone={dev.connectivity_status === 'ONLINE' ? 'success' : 'neutral'}>
+                        {dev.connectivity_status || 'NOT_TESTED'}
+                      </HostelBadge>
+                      {dev.endpoint_authorization && (
+                        <HostelBadge
+                          tone={
+                            dev.endpoint_authorization.is_authorized
+                              ? 'success'
+                              : dev.endpoint_authorization.config_drift_detected
+                                ? 'warning'
+                                : 'neutral'
+                          }
+                        >
+                          {dev.endpoint_authorization.is_authorized
+                            ? 'AUTH: VERIFIED'
+                            : dev.endpoint_authorization.config_drift_detected
+                              ? 'AUTH: DRIFT'
+                              : dev.endpoint_authorization.status === 'REVOKED'
+                                ? 'AUTH: REVOKED'
+                                : 'AUTH: PENDING'}
+                        </HostelBadge>
+                      )}
+                    </div>
                   </td>
                   <td style={{ padding: '0.85rem 1rem' }}>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', maxWidth: '300px' }}>
@@ -584,6 +677,29 @@ export default function HostelDevicesPage() {
                   </td>
                   <td style={{ padding: '0.85rem 1rem', textAlign: 'right' }}>
                     <div style={{ display: 'inline-flex', gap: '0.4rem' }}>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleEndpointAuth(dev)}
+                        disabled={authorizingId === dev.id}
+                        aria-label={`${dev.endpoint_authorization?.is_authorized ? 'Revoke' : 'Authorize'} ${dev.name}`}
+                        title={dev.endpoint_authorization?.is_authorized ? 'Revoke endpoint execution authorization' : 'Authorize verified endpoint for SDK execution'}
+                        style={{
+                          padding: '0.35rem 0.6rem',
+                          background: dev.endpoint_authorization?.is_authorized ? '#122217' : 'transparent',
+                          border: `1px solid ${dev.endpoint_authorization?.is_authorized ? '#22543d' : '#333'}`,
+                          color: dev.endpoint_authorization?.is_authorized ? '#86efac' : '#d1d5db',
+                          borderRadius: '2px',
+                          cursor: authorizingId === dev.id ? 'wait' : 'pointer',
+                          fontSize: '0.68rem',
+                          fontWeight: 800,
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.3rem',
+                        }}
+                      >
+                        {dev.endpoint_authorization?.is_authorized ? <ShieldOff size={12} /> : <ShieldCheck size={12} />}
+                        <span>{dev.endpoint_authorization?.is_authorized ? 'REVOKE' : 'APPROVE'}</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => openEditModal(dev)}

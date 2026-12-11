@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import HostelAutomationDeviceSelection from '../../components/HostelAutomationDeviceSelection';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
 
 const DAY_BUTTONS = [
   { id: 0, label: 'MON' },
@@ -26,11 +27,120 @@ const DAY_BUTTONS = [
 const ACTIVE_STATES = new Set([
   'QUEUED',
   'RUNNING',
-  'RECOVERY_WAIT',
   'RECOVERY_RETRY',
   'STOP_REQUESTED',
   'STOPPING',
 ]);
+
+const IST_WEEKDAY_TO_INDEX = {
+  Mon: 0,
+  Tue: 1,
+  Wed: 2,
+  Thu: 3,
+  Fri: 4,
+  Sat: 5,
+  Sun: 6,
+};
+
+const parseBackendTimestampMs = (value) => {
+  if (!value) return null;
+  const normalized = String(value).trim().replace(' ', 'T');
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+const getIstClockInfo = (nowMs = Date.now()) => {
+  try {
+    const dt = new Date(nowMs);
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(dt);
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    const dayIdx = IST_WEEKDAY_TO_INDEX[map.weekday] ?? ((dt.getDay() + 6) % 7);
+    const secsOfDay =
+      (Number(map.hour) % 24) * 3600 + Number(map.minute) * 60 + Number(map.second);
+    return { dayIdx, secsOfDay };
+  } catch {
+    const dt = new Date(nowMs);
+    return {
+      dayIdx: (dt.getDay() + 6) % 7,
+      secsOfDay: dt.getHours() * 3600 + dt.getMinutes() * 60 + dt.getSeconds(),
+    };
+  }
+};
+
+const computeHostelAutomationPollIntervalMs = (telemetryData, savedConfig, nowMs = Date.now()) => {
+  const state = String(telemetryData?.state || 'IDLE').toUpperCase();
+  if (telemetryData?.active_cycle || ACTIVE_STATES.has(state)) {
+    return 5000;
+  }
+
+  const catchupMs = parseBackendTimestampMs(telemetryData?.catchup_due_at);
+  if (catchupMs !== null) {
+    const diff = catchupMs - nowMs;
+    if (diff > 0 && diff <= 180000) {
+      return Math.max(5000, Math.min(180000, diff + 1500));
+    }
+    if (diff <= 0 && diff >= -20000) {
+      return 5000;
+    }
+  }
+
+  if (state === 'RECOVERY_WAIT') {
+    const nextCheckMs = parseBackendTimestampMs(telemetryData?.next_check_at);
+    if (nextCheckMs !== null) {
+      const diff = nextCheckMs - nowMs;
+      if (diff > 0 && diff <= 60000) {
+        return Math.max(5000, Math.min(60000, diff + 1500));
+      }
+      if (diff <= 0 && diff >= -20000) {
+        return 5000;
+      }
+    }
+    return 60000;
+  }
+
+  if (
+    savedConfig?.requested_enabled &&
+    Array.isArray(savedConfig.retrieval_times) &&
+    savedConfig.retrieval_times.length > 0
+  ) {
+    const allowedDays = new Set(Array.isArray(savedConfig.active_days) ? savedConfig.active_days : []);
+    const { dayIdx, secsOfDay } = getIstClockInfo(nowMs);
+    let nearestFutureMs = null;
+
+    for (let dayOffset = 0; dayOffset <= 1; dayOffset += 1) {
+      const checkDay = (dayIdx + dayOffset) % 7;
+      if (!allowedDays.has(checkDay)) continue;
+
+      for (const slot of savedConfig.retrieval_times) {
+        const m = /^(\d{2}):(\d{2})$/.exec(String(slot || '').trim());
+        if (!m) continue;
+        const slotSecs = Number(m[1]) * 3600 + Number(m[2]) * 60;
+        const diffMs = (dayOffset * 86400 + slotSecs - secsOfDay) * 1000;
+
+        if (dayOffset === 0 && diffMs <= 0 && diffMs >= -20000 && telemetryData?.latest_schedule_slot !== slot) {
+          return 5000;
+        }
+        if (diffMs > 0 && (nearestFutureMs === null || diffMs < nearestFutureMs)) {
+          nearestFutureMs = diffMs;
+        }
+      }
+    }
+
+    if (nearestFutureMs !== null && nearestFutureMs <= 180000) {
+      return Math.max(5000, Math.min(180000, nearestFutureMs + 1500));
+    }
+  }
+
+  return 180000;
+};
 
 function formatIstTimestamp(iso) {
   if (!iso) return 'NEVER';
@@ -98,14 +208,15 @@ export default function HostelAutomationPage() {
   const [scopeFeedback, setScopeFeedback] = useState(null);
   const [staleTelemetry, setStaleTelemetry] = useState(false);
   const [refreshingTelemetry, setRefreshingTelemetry] = useState(false);
+  const [bootstrapConfirmed, setBootstrapConfirmed] = useState(false);
 
   const isMountedRef = useRef(true);
-  const pollInFlightRef = useRef(false);
-  const pollTimerRef = useRef(null);
-  const activeStateRef = useRef(false);
+  const configRef = useRef(null);
+  const telemetryRef = useRef(null);
 
   const applyServerConfig = useCallback((cfg) => {
     if (!cfg) return;
+    configRef.current = cfg;
     setConfig(cfg);
     setRequestedEnabled(Boolean(cfg.requested_enabled));
     setRunTimes(Array.isArray(cfg.retrieval_times) ? [...cfg.retrieval_times] : []);
@@ -124,12 +235,17 @@ export default function HostelAutomationPage() {
       const data = await hostelApi.get('/api/automation/bootstrap');
       if (!isMountedRef.current) return;
       applyServerConfig(data.config);
+      telemetryRef.current = data.telemetry;
       setTelemetry(data.telemetry);
       setScopeData(data.device_scope);
       setStaleTelemetry(false);
+      setBootstrapConfirmed(true);
       setLoading(false);
     } catch (err) {
       if (!isMountedRef.current) return;
+      if (telemetryRef.current || configRef.current) {
+        setStaleTelemetry(true);
+      }
       setBanner({
         type: 'error',
         text: err?.message || 'Failed to load automation control configuration.',
@@ -138,24 +254,40 @@ export default function HostelAutomationPage() {
     }
   }, [hostelApi, applyServerConfig]);
 
-  const refreshTelemetryOnly = useCallback(
+  const fetchAutomationStatus = useCallback(
     async ({ signal } = {}) => {
-      if (pollInFlightRef.current) return;
-      pollInFlightRef.current = true;
-      try {
-        const nextTelemetry = await hostelApi.get('/api/automation/status', { signal });
-        if (!isMountedRef.current) return;
-        setTelemetry(nextTelemetry);
-        setStaleTelemetry(false);
-      } catch (err) {
-        if (!isMountedRef.current || err?.name === 'AbortError') return;
-        setStaleTelemetry(true);
-      } finally {
-        pollInFlightRef.current = false;
-      }
+      const nextTelemetry = await hostelApi.get('/api/automation/status', { signal });
+      if (!isMountedRef.current) return nextTelemetry;
+      telemetryRef.current = nextTelemetry;
+      setTelemetry(nextTelemetry);
+      setStaleTelemetry(false);
+      return nextTelemetry;
     },
     [hostelApi]
   );
+
+  const {
+    connectionState: pollConnectionState,
+    refreshNow: refreshTelemetryNow,
+    reschedule: rescheduleTelemetryPoll,
+  } = useAdaptivePolling({
+    fetcher: fetchAutomationStatus,
+    getIntervalMs: () =>
+      computeHostelAutomationPollIntervalMs(telemetryRef.current, configRef.current),
+    enabled: bootstrapConfirmed,
+    runImmediately: false,
+    pauseWhenHidden: true,
+    baseBackoffMs: 10000,
+    maxBackoffMs: 120000,
+  });
+
+  const refreshTelemetryOnly = useCallback(async () => {
+    try {
+      await refreshTelemetryNow();
+    } catch {
+      if (isMountedRef.current) setStaleTelemetry(true);
+    }
+  }, [refreshTelemetryNow]);
 
   const refreshScope = useCallback(async () => {
     try {
@@ -172,37 +304,22 @@ export default function HostelAutomationPage() {
   const isCycleActive = useMemo(() => {
     if (telemetry?.active_cycle) return true;
     const st = (telemetry?.state || '').toUpperCase();
-    return ACTIVE_STATES.has(st);
+    return ACTIVE_STATES.has(st) || st === 'RECOVERY_WAIT';
   }, [telemetry]);
-
-  useEffect(() => {
-    activeStateRef.current = isCycleActive;
-  }, [isCycleActive]);
 
   useEffect(() => {
     isMountedRef.current = true;
     loadBootstrap();
-
-    const controller = new AbortController();
-    const scheduleNext = () => {
-      const delayMs = activeStateRef.current ? 2500 : 10000;
-      pollTimerRef.current = setTimeout(async () => {
-        await refreshTelemetryOnly({ signal: controller.signal });
-        if (isMountedRef.current) {
-          scheduleNext();
-        }
-      }, delayMs);
-    };
-    scheduleNext();
-
     return () => {
       isMountedRef.current = false;
-      controller.abort();
-      if (pollTimerRef.current) {
-        clearTimeout(pollTimerRef.current);
-      }
     };
-  }, [loadBootstrap, refreshTelemetryOnly]);
+  }, [loadBootstrap]);
+
+  useEffect(() => {
+    if (bootstrapConfirmed) {
+      rescheduleTelemetryPoll();
+    }
+  }, [bootstrapConfirmed, telemetry?.state, config?.revision, rescheduleTelemetryPoll]);
 
   const scheduleDirty = useMemo(() => {
     if (!config) return false;
@@ -1316,7 +1433,7 @@ export default function HostelAutomationPage() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-            {staleTelemetry && (
+            {(staleTelemetry || pollConnectionState.isStale) && (
               <span
                 style={{
                   fontSize: '0.67rem',
@@ -1327,8 +1444,12 @@ export default function HostelAutomationPage() {
                   border: '1px solid #92400e',
                   color: '#fcd34d',
                 }}
+                title={pollConnectionState.lastError || 'Backend unreachable; retaining last verified telemetry'}
               >
                 STALE TELEMETRY
+                {pollConnectionState.nextRetryMs
+                  ? ` (RETRY ~${Math.round(pollConnectionState.nextRetryMs / 1000)}S)`
+                  : ''}
               </span>
             )}
             <span

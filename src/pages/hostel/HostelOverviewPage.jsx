@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
 import { HostelLoading, HostelModal } from '../../components/HostelShared';
+import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
 
 const ACTIVE_JOB_STATUSES = new Set(['QUEUED', 'RUNNING', 'CANCELLATION_REQUESTED']);
 
@@ -43,13 +44,14 @@ function arraysEqual(a, b) {
 
 export default function HostelOverviewPage() {
   const { hostelApi } = useHostelAuth();
-  const pollTimerRef = useRef(null);
   const prevManualDevicesRef = useRef('[]');
+  const mountedRef = useRef(true);
 
   const [loading, setLoading] = useState(true);
   const [refreshingStatus, setRefreshingStatus] = useState(false);
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
+  const [trackedJobId, setTrackedJobId] = useState(null);
   const [copied, setCopied] = useState(false);
 
   const [alert, setAlert] = useState(null); // { type: 'success' | 'error' | 'warning', text: string }
@@ -70,10 +72,7 @@ export default function HostelOverviewPage() {
   const [showUncommittedConfirm, setShowUncommittedConfirm] = useState(false);
 
   const stopPolling = useCallback(() => {
-    if (pollTimerRef.current) {
-      clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
+    setTrackedJobId(null);
   }, []);
 
   const enabledDevices = useMemo(
@@ -115,23 +114,32 @@ export default function HostelOverviewPage() {
   }, []);
 
   const loadAll = useCallback(
-    async ({ preserveForm = false, silent = false } = {}) => {
+    async ({ preserveForm = false, silent = false, dateOverride = null } = {}) => {
       if (!silent) setLoading(true);
       setRefreshingStatus(true);
       try {
-        const [ov, cfg, devResp, st, failed] = await Promise.all([
+        const [ov, cfg, devResp, st] = await Promise.all([
           hostelApi.get('/api/dashboard/overview'),
           hostelApi.get('/api/dashboard/config'),
           hostelApi.get('/api/devices'),
           hostelApi.get('/api/sync/status'),
-          hostelApi.get('/api/sync/failed-devices'),
         ]);
+        const effectiveIssueDate =
+          dateOverride !== null
+            ? dateOverride
+            : preserveForm
+              ? (targetDate || null)
+              : (cfg?.fetch_mode === 'HISTORICAL_DATE' && cfg?.target_date ? cfg.target_date : null);
+        const failedUrl = effectiveIssueDate
+          ? `/api/sync/failed-devices?attendance_date=${encodeURIComponent(effectiveIssueDate)}`
+          : '/api/sync/failed-devices';
+        const failed = await hostelApi.get(failedUrl);
         const devList = devResp?.items || [];
         setOverview(ov);
         setSavedConfig(cfg);
         setDevices(devList);
         setSyncStatus(st);
-        setFailedDevices(failed || { latest_job_id: null, items: [], total: 0 });
+        setFailedDevices(failed || { latest_job_id: null, attendance_date: effectiveIssueDate, items: [], review_items: [], total: 0 });
         if (!preserveForm) {
           syncFormFromConfig(cfg, devList);
         }
@@ -144,63 +152,71 @@ export default function HostelOverviewPage() {
         setRefreshingStatus(false);
       }
     },
-    [hostelApi, syncFormFromConfig]
+    [hostelApi, syncFormFromConfig, targetDate]
   );
 
-  const pollJobUntilDone = useCallback(
-    (jobId) => {
-      stopPolling();
-      setRunning(true);
-      pollTimerRef.current = setInterval(async () => {
-        try {
-          const job = await hostelApi.get(`/api/sync/status/${encodeURIComponent(jobId)}`);
-          setSyncStatus((prev) => ({
-            ...(prev || {}),
-            is_running: ACTIVE_JOB_STATUSES.has(job.status),
-            active_job: ACTIVE_JOB_STATUSES.has(job.status) ? job : null,
-            latest_job: job,
-          }));
-          if (!ACTIVE_JOB_STATUSES.has(job.status)) {
-            stopPolling();
-            setRunning(false);
-            const refreshed = await loadAll({ preserveForm: true, silent: true });
-            const issueCount = refreshed?.failed?.total ?? 0;
-            if (job.status === 'COMPLETED') {
-              setAlert({
-                type: 'success',
-                text: `SDK PULL COMPLETED (${job.attendance_date}): ${job.matched_resident_count} MATCHED, ${job.unmatched_record_count} QUARANTINED`,
-              });
-            } else if (job.status === 'PARTIALLY_COMPLETED') {
-              setAlert({
-                type: 'warning',
-                text: `SDK PULL PARTIALLY COMPLETED (${job.attendance_date}): ${issueCount} ISSUE DEVICE(S) RECORDED`,
-              });
-            } else {
-              setAlert({
-                type: 'error',
-                text: `SDK PULL ENDED WITH STATUS ${job.status}${job.error_summary ? `: ${job.error_summary}` : ''}`,
-              });
-            }
-          }
-        } catch (err) {
-          stopPolling();
-          setRunning(false);
-          setAlert({ type: 'error', text: err?.message || 'FAILED TO POLL ACTIVE SDK JOB' });
+  const pollActiveJobOnce = useCallback(
+    async ({ signal } = {}) => {
+      if (!trackedJobId) return null;
+      const job = await hostelApi.get(`/api/sync/status/${encodeURIComponent(trackedJobId)}`, { signal });
+      if (!mountedRef.current || !job) return job;
+      setSyncStatus((prev) => ({
+        ...(prev || {}),
+        is_running: ACTIVE_JOB_STATUSES.has(job.status),
+        active_job: ACTIVE_JOB_STATUSES.has(job.status) ? job : null,
+        latest_job: job,
+      }));
+      if (!ACTIVE_JOB_STATUSES.has(job.status)) {
+        setTrackedJobId(null);
+        setRunning(false);
+        const refreshed = await loadAll({ preserveForm: true, silent: true });
+        const issueCount = refreshed?.failed?.total ?? 0;
+        if (job.status === 'COMPLETED') {
+          setAlert({
+            type: 'success',
+            text: `SDK PULL COMPLETED (${job.attendance_date}): ${job.matched_resident_count} MATCHED, ${job.unmatched_record_count} QUARANTINED`,
+          });
+        } else if (job.status === 'PARTIALLY_COMPLETED') {
+          setAlert({
+            type: 'warning',
+            text: `SDK PULL PARTIALLY COMPLETED (${job.attendance_date}): ${issueCount} ISSUE DEVICE(S) RECORDED`,
+          });
+        } else {
+          setAlert({
+            type: 'error',
+            text: `SDK PULL ENDED WITH STATUS ${job.status}${job.error_summary ? `: ${job.error_summary}` : ''}`,
+          });
         }
-      }, 2000);
+      }
+      return job;
     },
-    [hostelApi, loadAll, stopPolling]
+    [hostelApi, loadAll, trackedJobId]
   );
+
+  const { connectionState: sdkPollConnection } = useAdaptivePolling({
+    fetcher: pollActiveJobOnce,
+    getIntervalMs: () => 3500,
+    enabled: Boolean(trackedJobId),
+    runImmediately: false,
+    pauseWhenHidden: true,
+    baseBackoffMs: 10000,
+    maxBackoffMs: 120000,
+  });
+
+  const pollJobUntilDone = useCallback((jobId) => {
+    setRunning(true);
+    setTrackedJobId(jobId);
+  }, []);
 
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
     loadAll({ preserveForm: false }).then((res) => {
-      if (mounted && res?.st?.active_job && ACTIVE_JOB_STATUSES.has(res.st.active_job.status)) {
+      if (mountedRef.current && res?.st?.active_job && ACTIVE_JOB_STATUSES.has(res.st.active_job.status)) {
         pollJobUntilDone(res.st.active_job.id);
       }
     });
     return () => {
-      mounted = false;
+      mountedRef.current = false;
       stopPolling();
     };
   }, [loadAll, pollJobUntilDone, stopPolling]);
@@ -527,6 +543,17 @@ export default function HostelOverviewPage() {
   };
 
   const failedItems = failedDevices?.items || [];
+  const reviewItems = failedDevices?.review_items || [];
+  const activeJob =
+    syncStatus?.active_job && ACTIVE_JOB_STATUSES.has(syncStatus.active_job.status)
+      ? syncStatus.active_job
+      : null;
+  const activeOrLatestJob =
+    activeJob || syncStatus?.latest_job || overview?.last_completed_job || null;
+  const executionSummary =
+    failedDevices?.execution_summary ||
+    activeOrLatestJob?.coverage_summary?.execution_summary ||
+    null;
   const failedDeviceNames = useMemo(() => failedItems.map((d) => d.device_name), [failedItems]);
   const failedJsonArrayText = useMemo(() => JSON.stringify(failedDeviceNames), [failedDeviceNames]);
   const lastRunTimestamp =
@@ -534,6 +561,19 @@ export default function HostelOverviewPage() {
     overview?.last_completed_job?.completed_at ||
     failedItems[0]?.completed_at ||
     null;
+
+  const refreshIssueDevicesForDate = useCallback(
+    async (dateStr) => {
+      try {
+        const q = dateStr ? `?attendance_date=${encodeURIComponent(dateStr)}` : '';
+        const failed = await hostelApi.get(`/api/sync/failed-devices${q}`);
+        if (failed) setFailedDevices(failed);
+      } catch {
+        // Ignore transient lookup error while editing date
+      }
+    },
+    [hostelApi]
+  );
 
   const handleCopyIssueDevices = async () => {
     try {
@@ -574,13 +614,30 @@ export default function HostelOverviewPage() {
   }
 
   const livePermitted = Boolean(syncStatus?.live_processing_enabled ?? overview?.live_processing_authorized);
-  const activeJob = syncStatus?.active_job && ACTIVE_JOB_STATUSES.has(syncStatus.active_job.status)
-    ? syncStatus.active_job
-    : null;
-  const activeOrLatestJob = activeJob || syncStatus?.latest_job || overview?.last_completed_job || null;
 
   return (
     <div className="hostel-sdk-container">
+      {/* Connection Recovery Warning (preserves last verified data) */}
+      {sdkPollConnection.isStale && trackedJobId && (
+        <div
+          role="status"
+          style={{
+            padding: '0.75rem 1.25rem',
+            marginBottom: '1rem',
+            background: '#1c180e',
+            borderLeft: '2px solid #fbbf24',
+            color: '#fde68a',
+            fontSize: '0.72rem',
+            fontWeight: 700,
+            letterSpacing: '0.05em',
+            textTransform: 'uppercase',
+          }}
+        >
+          CONNECTION UNSTABLE DURING SDK MONITORING — RETAINING LAST VERIFIED STATUS (NEXT RETRY ~
+          {sdkPollConnection.nextRetryMs ? Math.round(sdkPollConnection.nextRetryMs / 1000) : 10}S)
+        </div>
+      )}
+
       {/* Status Alert Banner (monochrome matching Academic SdkControlPage) */}
       {alert?.text && (
         <div
@@ -675,7 +732,7 @@ export default function HostelOverviewPage() {
                 textTransform: 'uppercase',
               }}
             >
-              {livePermitted ? 'LIVE_SYNC: ENABLED' : 'GATE: LIVE_PROCESSING_ENABLED=FALSE'}
+              {livePermitted ? 'LIVE_SYNC: READY' : 'LIVE_SYNC: DISABLED'}
             </span>
             <button
               type="button"
@@ -794,7 +851,10 @@ export default function HostelOverviewPage() {
                 {targetDate && (
                   <button
                     type="button"
-                    onClick={() => setTargetDate('')}
+                    onClick={() => {
+                    setTargetDate('');
+                    refreshIssueDevicesForDate('');
+                  }}
                     style={{
                       background: '#1a1a1a',
                       color: '#d1d5db',
@@ -821,7 +881,11 @@ export default function HostelOverviewPage() {
                 id="fetchDate"
                 className="input-tech"
                 value={targetDate}
-                onChange={(e) => setTargetDate(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setTargetDate(val);
+                  refreshIssueDevicesForDate(val || '');
+                }}
                 style={{
                   backgroundColor: '#0a0a0a',
                   border: `1px solid ${!dateValidation.valid ? '#7f1d1d' : '#222'}`,
@@ -872,8 +936,8 @@ export default function HostelOverviewPage() {
                   </div>
                   <div style={{ fontSize: '0.6rem', color: autoPurgeRequested ? '#f87171' : '#6b7280', fontWeight: 700 }}>
                     {autoPurgeRequested
-                      ? 'RESTRICTED BY BACKEND (AUTO_PURGE_PROHIBITED)'
-                      : 'FULL BUFFER DELETION RESTRICTED (FALSE)'}
+                      ? 'DESTRUCTIVE BUFFER PURGE ARMED (REQUIRES VERIFIED FULL BACKUP)'
+                      : 'FULL BUFFER DELETION DISABLED BY DEFAULT (SAFE MODE)'}
                   </div>
                 </div>
 
@@ -910,7 +974,7 @@ export default function HostelOverviewPage() {
                 </button>
               </div>
               <div style={{ fontSize: '0.63rem', color: '#6b7280', marginTop: '0.5rem', fontWeight: 700 }}>
-                IRREVERSIBLE FULL TERMINAL BUFFER CLEAR — REMAINS BLOCKED UNTIL MULTI-DATE PRESERVATION & AUDIT GATES PASS.
+                IRREVERSIBLE FULL TERMINAL BUFFER CLEAR — REQUIRES FULL MULTI-DATE BACKUP, SHA256 & AUDIT VERIFICATION.
               </div>
             </div>
           </div>
@@ -1117,13 +1181,13 @@ export default function HostelOverviewPage() {
             {failedItems.length === 0 ? (
               <div style={{ fontSize: '0.72rem', color: '#737373', fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase' }}>
                 {failedDevices?.latest_job_id
-                  ? `NO FAILED DEVICES IN LATEST EXECUTION (${failedDevices.latest_job_id}).`
+                  ? `NO OUTSTANDING FAILED DEVICES FOR ${failedDevices.attendance_date || 'LATEST EXECUTION'} (${failedDevices.latest_job_id}).`
                   : 'NO SDK EXECUTION RECORDED YET — FAILED DEVICES FROM COMPLETED JOBS WILL APPEAR HERE.'}
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
                 <div style={{ fontSize: '0.68rem', color: '#9ca3af', fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-                  FAILURE CLASSIFICATION DETAILS ({failedItems.length} • JOB {failedDevices.latest_job_id})
+                  FAILURE CLASSIFICATION DETAILS ({failedItems.length} • DATE {failedDevices?.attendance_date || 'LATEST'} • JOB {failedDevices.latest_job_id})
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
                   {failedItems.map((item) => (
@@ -1143,13 +1207,70 @@ export default function HostelOverviewPage() {
                       }}
                     >
                       <span>
-                        <strong style={{ color: '#f87171' }}>{item.device_name}</strong> [{item.outcome}
-                        {item.error_classification ? ` / ${item.error_classification}` : ''}]
+                        <strong style={{ color: '#f87171' }}>{item.device_name}</strong> ({item.device_ip}:{item.device_port}) [{item.outcome}
+                        {item.error_classification ? ` / ${item.error_classification}` : ''}] • {item.issue_category || 'RETRY_QUEUE'}
                       </span>
                       <span style={{ color: '#9ca3af' }}>{item.error_message || 'Execution did not complete'}</span>
                     </div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {reviewItems.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                <div style={{ fontSize: '0.68rem', color: '#fbbf24', fontWeight: 800, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
+                  NO MATCHING RESIDENT RECORDS / ADMIN REVIEW REQUIRED ({reviewItems.length})
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                  {reviewItems.map((item) => (
+                    <div
+                      key={`rev-${item.device_id}`}
+                      style={{
+                        background: '#0a0a0a',
+                        border: '1px solid #332701',
+                        padding: '0.55rem 0.85rem',
+                        fontSize: '0.74rem',
+                        fontFamily: 'monospace',
+                        color: '#fde68a',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        gap: '0.75rem',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span>
+                        <strong>{item.device_name}</strong> ({item.device_ip}:{item.device_port}) [{item.error_classification || 'NO_MATCHING_RESIDENT_RECORDS'}]
+                      </span>
+                      <span style={{ color: '#d1d5db' }}>{item.error_message}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {executionSummary && (
+              <div
+                style={{
+                  background: '#0a0a0a',
+                  border: '1px solid #222',
+                  padding: '0.65rem 0.9rem',
+                  fontSize: '0.7rem',
+                  fontFamily: 'monospace',
+                  color: '#9ca3af',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '0.85rem',
+                }}
+              >
+                <span>SELECTED: {executionSummary.total_devices_selected ?? 0}</span>
+                <span>UPDATED: {executionSummary.devices_updated_and_verified ?? 0}</span>
+                <span>UP_TO_DATE: {executionSummary.devices_already_up_to_date ?? 0}</span>
+                <span>NO_LOG: {executionSummary.devices_no_attendance_records ?? 0}</span>
+                <span>OFFLINE: {executionSummary.devices_offline ?? 0}</span>
+                <span>FAILED: {executionSummary.devices_failed ?? 0}</span>
+                <span>NO_MATCH: {executionSummary.devices_no_matching_resident_records ?? 0}</span>
+                <span>EXCEL: {executionSummary.excel_workbook_commit || 'N/A'}</span>
               </div>
             )}
 
@@ -1176,10 +1297,9 @@ export default function HostelOverviewPage() {
               </div>
             </div>
             <p style={{ margin: 0 }}>
-              The Option A direct-buffer retrieval adapter currently filters punches to the target attendance date and discards records
-              outside that date, so single-date sync does not durably preserve all terminal history. Accordingly, the backend enforces{' '}
-              <code>AUTO_PURGE_LOGS=false</code>, SQLite <code>CHECK (auto_purge_logs = 0)</code>, and read-only terminal access (
-              <code>AutoPurgeProhibitedError</code>). Devices that fail retrieval, processing, persistence, or verification are never purged.
+              Full terminal log purge clears every date in the device buffer after a complete multi-date JSON backup (including unmatched
+              records) is persisted, SHA256-verified, and SQLite/workbook commits succeed. Devices that fail retrieval, processing,
+              persistence, or verification are never purged. When server-side <code>AUTO_PURGE_LOGS=false</code>, this remains blocked.
             </p>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.75rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
               <button
@@ -1201,12 +1321,12 @@ export default function HostelOverviewPage() {
                   setShowPurgeConfirm(false);
                   setAlert({
                     type: 'warning',
-                    text: 'AUTO_PURGE_LOGS TOGGLED FOR GATE INSPECTION — BACKEND WILL REJECT COMMIT/EXECUTION WHILE UNSUPPORTED.',
+                    text: 'AUTO_PURGE_LOGS SELECTED — DESTRUCTIVE PURGE STILL REQUIRES SERVER AUTHORIZATION (AUTO_PURGE_LOGS=true) & VERIFIED FULL-BUFFER BACKUP.',
                   });
                 }}
                 style={{ background: '#222', color: '#f87171', border: '1px solid #7f1d1d' }}
               >
-                Inspect Restriction (Surface Backend Error)
+                Acknowledge Warning (Test Request)
               </button>
             </div>
           </div>

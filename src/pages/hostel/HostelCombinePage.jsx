@@ -1,14 +1,39 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FileSpreadsheet, Layers, RefreshCw, Server } from 'lucide-react';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
+
+function formatIstTimestamp(isoStr) {
+  if (!isoStr) return '';
+  try {
+    const dt = new Date(isoStr);
+    if (Number.isNaN(dt.getTime())) return String(isoStr);
+    const fmt = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+    return `${fmt.format(dt)} IST`;
+  } catch {
+    return String(isoStr);
+  }
+}
 
 export default function HostelCombinePage() {
   const { hostelApi } = useHostelAuth();
   const [running, setRunning] = useState(false);
+  const [trackedJobId, setTrackedJobId] = useState(null);
   const [status, setStatus] = useState({
     type: '',
     text: '',
     details: null,
+    reportMeta: '',
+    outputSummary: '',
     completedAt: null,
     restriction: '',
     warnings: [],
@@ -22,37 +47,116 @@ export default function HostelCombinePage() {
     };
   }, []);
 
-  const pollUntilComplete = async (jobId) => {
-    const deadline = Date.now() + 120000;
-    while (!unmountedRef.current && Date.now() < deadline) {
-      const job = await hostelApi.get(`/api/reports/combine-sheets/${encodeURIComponent(jobId)}`);
-      if (unmountedRef.current) return null;
+  const applySettledJob = useCallback((finalJob) => {
+    if (!finalJob || unmountedRef.current) return;
+    setTrackedJobId(null);
+    setRunning(false);
 
-      if (job.status === 'COMPLETED' || job.status === 'FAILED') {
-        return job;
-      }
-
+    if (finalJob.status === 'FAILED') {
       setStatus({
-        type: 'info',
-        text: `COMPILING REPORTS... ${job.progress_percent ?? 0}% (${job.current_stage || 'RUNNING'})`,
+        type: 'error',
+        text: `FAULT DETECTED: ${finalJob.error_summary || 'COMPILATION SEQUENCE FAILED'}`,
         details: null,
-        completedAt: null,
+        reportMeta: finalJob.report_date ? `REPORT_DATE: ${finalJob.report_date}` : '',
+        outputSummary: '',
+        completedAt: finalJob.completed_at ? formatIstTimestamp(finalJob.completed_at) : null,
         restriction: '',
         warnings: [],
       });
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      return;
     }
-    throw new Error('TIMED OUT WAITING FOR COMBINE SHEETS COMPLETION');
-  };
+
+    const generated = Number(finalJob.generated_count || 0);
+    const updated = Number(finalJob.updated_count || 0);
+    const unchanged = Number(finalJob.unchanged_count || 0);
+    const failed = Number(finalJob.failed_count || 0);
+    const pubStatus = finalJob.publication_status || (finalJob.publication_restricted ? 'STAGING_ONLY' : 'PUBLISHED');
+    const pubFailed = pubStatus === 'COMPILED_PUBLICATION_FAILED';
+    const dateWarnings = (finalJob.results || [])
+      .filter((r) => r.error)
+      .map((r) => `${r.attendance_date} (${r.source_filename}): ${r.error}`);
+
+    let statusType = 'success';
+    let headline = 'COMPILATION SEQUENCE COMPLETE: TEXT REPORT FILES READY';
+    if (pubFailed) {
+      statusType = 'warning';
+      headline = 'COMPILED — PUBLICATION FAILED';
+    } else if (failed > 0) {
+      statusType = 'warning';
+      headline = `COMPILATION COMPLETED WITH WARNINGS: ${generated + updated} WRITTEN, ${failed} FAILED`;
+    }
+
+    const outputSummaryParts = [];
+    if (finalJob.latest_output_filename) {
+      outputSummaryParts.push(`REPORT: ${finalJob.latest_output_filename}`);
+    }
+    if (finalJob.combined_excel_path) {
+      outputSummaryParts.push('COMBINED_XLSX: READY');
+    }
+
+    setStatus({
+      type: statusType,
+      text: headline,
+      details: `GENERATED: ${generated} • UPDATED: ${updated} • UNCHANGED: ${unchanged} • FAILED: ${failed}`,
+      reportMeta: `REPORT_DATE: ${finalJob.report_date || 'N/A'} • VERIFICATION: ${finalJob.verification_status || 'N/A'} • PUBLICATION: ${pubStatus}`,
+      outputSummary: outputSummaryParts.join(' • '),
+      completedAt: finalJob.completed_at ? formatIstTimestamp(finalJob.completed_at) : null,
+      restriction: finalJob.publication_restricted
+        ? finalJob.publication_restriction_reason ||
+          'REPORT_PUBLICATION_ENABLED=FALSE: GENERATED IN PROTECTED STAGING ONLY'
+        : finalJob.publication_restriction_reason || '',
+      warnings: finalJob.error_summary ? [finalJob.error_summary, ...dateWarnings] : dateWarnings,
+    });
+  }, []);
+
+  const pollCombineJob = useCallback(
+    async ({ signal } = {}) => {
+      if (!trackedJobId) return null;
+      const job = await hostelApi.get(
+        `/api/reports/combine-sheets/${encodeURIComponent(trackedJobId)}`,
+        { signal }
+      );
+      if (unmountedRef.current || !job) return job;
+
+      if (job.status === 'COMPLETED' || job.status === 'FAILED') {
+        applySettledJob(job);
+      } else {
+        setStatus({
+          type: 'info',
+          text: `COMPILING REPORTS... ${job.progress_percent ?? 0}% (${job.current_stage || 'RUNNING'})`,
+          details: null,
+          reportMeta: '',
+          outputSummary: '',
+          completedAt: null,
+          restriction: '',
+          warnings: [],
+        });
+      }
+      return job;
+    },
+    [hostelApi, trackedJobId, applySettledJob]
+  );
+
+  const { connectionState: combinePollConnection } = useAdaptivePolling({
+    fetcher: pollCombineJob,
+    getIntervalMs: () => 5000,
+    enabled: Boolean(trackedJobId),
+    runImmediately: false,
+    pauseWhenHidden: true,
+    baseBackoffMs: 10000,
+    maxBackoffMs: 120000,
+  });
 
   const handleRunCombine = async () => {
-    if (running) return;
+    if (running || trackedJobId) return;
     try {
       setRunning(true);
       setStatus({
         type: 'info',
         text: 'INITIALIZING DATA COMPILATION...',
         details: null,
+        reportMeta: '',
+        outputSummary: '',
         completedAt: null,
         restriction: '',
         warnings: [],
@@ -62,61 +166,37 @@ export default function HostelCombinePage() {
         force_regenerate: false,
       });
 
-      const finalJob =
-        started.status === 'COMPLETED' || started.status === 'FAILED'
-          ? started
-          : await pollUntilComplete(started.job_id);
-
-      if (!finalJob || unmountedRef.current) return;
-
-      if (finalJob.status === 'FAILED') {
-        setStatus({
-          type: 'error',
-          text: `FAULT DETECTED: ${finalJob.error_summary || 'COMPILATION SEQUENCE FAILED'}`,
-          details: null,
-          completedAt: finalJob.completed_at || null,
-          restriction: '',
-          warnings: [],
-        });
-        return;
+      if (!unmountedRef.current) {
+        if (started.status === 'COMPLETED' || started.status === 'FAILED') {
+          applySettledJob(started);
+        } else {
+          setStatus({
+            type: 'info',
+            text: `COMPILING REPORTS... ${started.progress_percent ?? 0}% (${started.current_stage || 'QUEUED'})`,
+            details: null,
+            reportMeta: '',
+            outputSummary: '',
+            completedAt: null,
+            restriction: '',
+            warnings: [],
+          });
+          setTrackedJobId(started.job_id);
+        }
       }
-
-      const generated = Number(finalJob.generated_count || 0);
-      const updated = Number(finalJob.updated_count || 0);
-      const unchanged = Number(finalJob.unchanged_count || 0);
-      const failed = Number(finalJob.failed_count || 0);
-      const dateWarnings = (finalJob.results || [])
-        .filter((r) => r.error)
-        .map((r) => `${r.attendance_date} (${r.source_filename}): ${r.error}`);
-
-      setStatus({
-        type: failed > 0 ? 'warning' : 'success',
-        text:
-          failed > 0
-            ? `COMPILATION COMPLETED WITH WARNINGS: ${generated + updated} WRITTEN, ${failed} FAILED`
-            : 'COMPILATION SEQUENCE COMPLETE: TEXT REPORT FILES READY',
-        details: `GENERATED: ${generated} • UPDATED: ${updated} • UNCHANGED: ${unchanged} • FAILED: ${failed}`,
-        completedAt: finalJob.completed_at || null,
-        restriction: finalJob.publication_restricted
-          ? finalJob.publication_restriction_reason ||
-            'REPORT_PUBLICATION_ENABLED=FALSE: GENERATED IN PROTECTED STAGING ONLY'
-          : '',
-        warnings: finalJob.error_summary ? [finalJob.error_summary, ...dateWarnings] : dateWarnings,
-      });
     } catch (err) {
       if (!unmountedRef.current) {
+        setRunning(false);
+        setTrackedJobId(null);
         setStatus({
           type: 'error',
           text: `FAULT DETECTED: ${err?.message || 'PROCESS INTERRUPTED'}`,
           details: null,
+          reportMeta: '',
+          outputSummary: '',
           completedAt: null,
           restriction: '',
           warnings: [],
         });
-      }
-    } finally {
-      if (!unmountedRef.current) {
-        setRunning(false);
       }
     }
   };
@@ -282,6 +362,16 @@ export default function HostelCombinePage() {
                   {status.details}
                 </div>
               )}
+              {status.reportMeta && (
+                <div style={{ color: '#e5e7eb', paddingLeft: '1.1rem', fontWeight: 600 }}>
+                  {status.reportMeta}
+                </div>
+              )}
+              {status.outputSummary && (
+                <div style={{ color: '#9ca3af', paddingLeft: '1.1rem', fontWeight: 600 }}>
+                  {status.outputSummary}
+                </div>
+              )}
               {status.completedAt && (
                 <div style={{ color: '#9ca3af', paddingLeft: '1.1rem', fontWeight: 600 }}>
                   COMPLETED_AT: {status.completedAt}
@@ -295,6 +385,15 @@ export default function HostelCombinePage() {
               {status.warnings.length > 0 && (
                 <div style={{ color: '#fca5a5', paddingLeft: '1.1rem', fontWeight: 600 }}>
                   {status.warnings.join(' | ')}
+                </div>
+              )}
+              {combinePollConnection.isStale && trackedJobId && (
+                <div style={{ color: '#fbbf24', paddingLeft: '1.1rem', fontWeight: 600 }}>
+                  CONNECTION INTERRUPTED — RETAINING JOB {trackedJobId} (RETRY ~
+                  {combinePollConnection.nextRetryMs
+                    ? Math.round(combinePollConnection.nextRetryMs / 1000)
+                    : 10}
+                  S)
                 </div>
               )}
             </div>

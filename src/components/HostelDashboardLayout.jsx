@@ -1,9 +1,78 @@
-import React, { useEffect, useState } from 'react';
+import React, { Component, useEffect, useState } from 'react';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
-import { Menu, Shield, User } from 'lucide-react';
+import { AlertTriangle, Menu, RefreshCw, Shield, User } from 'lucide-react';
 import HostelSidebar, { HOSTEL_NAV_ITEMS } from './HostelSidebar';
 import { useHostelAuth } from '../utils/HostelAuthContext';
 import { HostelBadge } from './HostelShared';
+
+class HostelRouteErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'Unexpected rendering error in Hostel view.',
+    };
+  }
+
+  componentDidCatch(error, errorInfo) {
+    if (typeof console !== 'undefined' && console.error) {
+      console.error('[HostelRouteErrorBoundary]', error, errorInfo);
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          style={{
+            maxWidth: '720px',
+            margin: '2rem auto',
+            padding: '1.75rem',
+            background: '#141414',
+            border: '1px solid #7f1d1d',
+            borderRadius: '2px',
+            color: '#f3f4f6',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', marginBottom: '0.85rem', color: '#f87171' }}>
+            <AlertTriangle size={18} />
+            <strong style={{ fontSize: '0.85rem', letterSpacing: '0.08em', textTransform: 'uppercase' }}>
+              HOSTEL INTERFACE RENDER ERROR
+            </strong>
+          </div>
+          <p style={{ margin: '0 0 1.25rem 0', fontFamily: 'monospace', fontSize: '0.82rem', color: '#fca5a5' }}>
+            {this.state.errorMessage}
+          </p>
+          <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn-solid"
+              onClick={() => this.setState({ hasError: false, errorMessage: '' })}
+              style={{ background: '#fff', color: '#000', fontWeight: 800 }}
+            >
+              <RefreshCw size={14} />
+              <span>RETRY VIEW</span>
+            </button>
+            <button
+              type="button"
+              className="btn-solid"
+              onClick={() => window.location.reload()}
+              style={{ background: '#222', color: '#fff', border: '1px solid #333' }}
+            >
+              <span>RELOAD PAGE</span>
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 const PRESERVED_ROUTE_LABELS = {
   '/hostel/sync': 'ATTENDANCE SYNC',
@@ -122,7 +191,9 @@ export default function HostelDashboardLayout() {
         </header>
 
         <div className="hostel-content">
-          <Outlet />
+          <HostelRouteErrorBoundary key={location.pathname}>
+            <Outlet />
+          </HostelRouteErrorBoundary>
         </div>
       </main>
     </div>

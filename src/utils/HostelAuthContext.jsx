@@ -49,8 +49,17 @@ export const HostelAuthProvider = ({ children }) => {
     [handleUnauthorized]
   );
 
+  const clearHostelSessionWithCache = useCallback(
+    (notice = null) => {
+      hostelApi.clearCache();
+      clearHostelSession(notice);
+    },
+    [hostelApi, clearHostelSession]
+  );
+
   const login = useCallback(
     async (username, password) => {
+      hostelApi.clearCache();
       const resp = await hostelApi.post(
         '/api/auth/login',
         { username, password },
@@ -59,6 +68,7 @@ export const HostelAuthProvider = ({ children }) => {
       if (!resp || !resp.access_token || resp.admin?.role !== 'hostel_admin') {
         throw new Error('Unexpected hostel authentication response or invalid role.');
       }
+      hostelApi.clearCache();
       tokenRef.current = resp.access_token;
 
       // Immediately verify issued token and administrator profile via GET /api/auth/me
@@ -100,9 +110,9 @@ export const HostelAuthProvider = ({ children }) => {
     } catch {
       // Clear local memory session regardless of network failure
     } finally {
-      clearHostelSession(null);
+      clearHostelSessionWithCache(null);
     }
-  }, [hostelApi, clearHostelSession]);
+  }, [hostelApi, clearHostelSessionWithCache]);
 
   const recentAuthSecondsRemaining = useCallback(() => {
     if (!sessionState.isAuthenticated || !sessionState.loggedInAtMs) return 0;
