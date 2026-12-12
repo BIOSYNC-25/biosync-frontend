@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useHostelSyncMonitor } from '../../utils/useHostelSyncMonitor';
 import { HostelAlert, HostelBadge, HostelEmpty, HostelLoading, HostelModal } from '../../components/HostelShared';
 
 const IPV4_REGEX = /^(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$/;
@@ -90,6 +91,16 @@ export default function HostelDevicesPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useHostelSyncMonitor({
+    hostelApi,
+    enabled: true,
+    onRevisionChanged: () => {
+      if (!modalMode && !deleteTarget && !revisionsModal) {
+        loadData();
+      }
+    },
+  });
 
   const filteredDevices = useMemo(() => {
     return devices.filter((dev) => {
@@ -656,24 +667,58 @@ export default function HostelDevicesPage() {
                     </div>
                   </td>
                   <td style={{ padding: '0.85rem 1rem' }}>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', maxWidth: '300px' }}>
-                      {(dev.worksheets || []).map((wsName) => (
-                        <span
-                          key={wsName}
-                          style={{
-                            background: '#0a0a0a',
-                            border: '1px solid #2a2a2a',
-                            color: '#ccc',
-                            padding: '0.18rem 0.45rem',
-                            borderRadius: '2px',
-                            fontSize: '0.68rem',
-                            fontWeight: 700,
-                          }}
-                        >
-                          {wsName}
-                        </span>
-                      ))}
-                    </div>
+                    {(() => {
+                      const activeSheets = Array.isArray(dev.active_worksheets)
+                        ? dev.active_worksheets
+                        : (dev.worksheets || []);
+                      const unavailSheets = Array.isArray(dev.unavailable_worksheets)
+                        ? dev.unavailable_worksheets
+                        : [];
+                      return (
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem', maxWidth: '380px', alignItems: 'center' }}>
+                          {activeSheets.map((wsName) => (
+                            <span
+                              key={wsName}
+                              title="Active mapped worksheet"
+                              style={{
+                                background: '#0a0a0a',
+                                border: '1px solid #2a2a2a',
+                                color: '#ccc',
+                                padding: '0.16rem 0.42rem',
+                                borderRadius: '2px',
+                                fontSize: '0.67rem',
+                                fontWeight: 700,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {wsName}
+                            </span>
+                          ))}
+                          {activeSheets.length === 0 && (
+                            <span style={{ fontSize: '0.68rem', color: '#888', fontStyle: 'italic' }}>
+                              No active sheets
+                            </span>
+                          )}
+                          {unavailSheets.length > 0 && (
+                            <span
+                              title={`Preserved historical/inactive mappings: ${unavailSheets.join(', ')}`}
+                              style={{
+                                background: '#1c1810',
+                                border: '1px solid #543d28',
+                                color: '#d69e2e',
+                                padding: '0.16rem 0.45rem',
+                                borderRadius: '2px',
+                                fontSize: '0.66rem',
+                                fontWeight: 700,
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              +{unavailSheets.length} HIST PRESERVED
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td style={{ padding: '0.85rem 1rem', textAlign: 'right' }}>
                     <div style={{ display: 'inline-flex', gap: '0.4rem' }}>

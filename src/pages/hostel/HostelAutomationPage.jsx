@@ -13,6 +13,7 @@ import {
 import HostelAutomationDeviceSelection from '../../components/HostelAutomationDeviceSelection';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
 import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
+import { useHostelSyncMonitor } from '../../utils/useHostelSyncMonitor';
 
 const DAY_BUTTONS = [
   { id: 0, label: 'MON' },
@@ -300,6 +301,18 @@ export default function HostelAutomationPage() {
       setScopeFeedback({ type: 'error', text: err?.message || 'Failed to refresh device scope.' });
     }
   }, [hostelApi]);
+
+  useHostelSyncMonitor({
+    hostelApi,
+    enabled: bootstrapConfirmed,
+    onDeviceRegistryChanged: () => {
+      refreshScope();
+      refreshTelemetryNow();
+    },
+    onRevisionChanged: () => {
+      refreshTelemetryNow();
+    },
+  });
 
   const isCycleActive = useMemo(() => {
     if (telemetry?.active_cycle) return true;

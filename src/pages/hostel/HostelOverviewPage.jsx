@@ -14,6 +14,7 @@ import {
 import { useHostelAuth } from '../../utils/HostelAuthContext';
 import { HostelLoading, HostelModal } from '../../components/HostelShared';
 import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
+import { useHostelSyncMonitor } from '../../utils/useHostelSyncMonitor';
 
 const ACTIVE_JOB_STATUSES = new Set(['QUEUED', 'RUNNING', 'CANCELLATION_REQUESTED']);
 
@@ -201,6 +202,14 @@ export default function HostelOverviewPage() {
     pauseWhenHidden: true,
     baseBackoffMs: 10000,
     maxBackoffMs: 120000,
+  });
+
+  useHostelSyncMonitor({
+    hostelApi,
+    enabled: !trackedJobId,
+    onRevisionChanged: () => {
+      loadAll({ preserveForm: true, silent: true });
+    },
   });
 
   const pollJobUntilDone = useCallback((jobId) => {

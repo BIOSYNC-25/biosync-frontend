@@ -42,7 +42,14 @@ function StatCard({ title, value, sub, accent = '#fff' }) {
   );
 }
 
-export default function HostelDataOverviewTab({ overview, loading, onSelectTab }) {
+export default function HostelDataOverviewTab({
+  overview,
+  loading,
+  syncStatus,
+  onSyncNow,
+  syncingNow,
+  onSelectTab,
+}) {
   if (loading && !overview) {
     return (
       <div
@@ -150,8 +157,8 @@ export default function HostelDataOverviewTab({ overview, loading, onSelectTab }
           >
             HOSTEL ROSTER BREAKDOWN
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '0.65rem', marginBottom: '1.15rem' }}>
-            {['BH1', 'BH2', 'GH1', 'GH2'].map((code) => (
+          <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.max(1, Math.min(4, Object.keys(hc).length || 1))}, 1fr)`, gap: '0.65rem', marginBottom: '1.15rem' }}>
+            {Object.entries(hc).map(([code, count]) => (
               <div
                 key={code}
                 style={{
@@ -164,7 +171,7 @@ export default function HostelDataOverviewTab({ overview, loading, onSelectTab }
               >
                 <div style={{ fontSize: '0.7rem', color: '#888', fontWeight: 700 }}>{code}</div>
                 <div style={{ fontSize: '1.25rem', fontWeight: 800, color: '#fff', marginTop: '0.15rem', fontFamily: 'monospace' }}>
-                  {hc[code] ?? 0}
+                  {count ?? 0}
                 </div>
               </div>
             ))}
@@ -301,6 +308,107 @@ export default function HostelDataOverviewTab({ overview, loading, onSelectTab }
         </div>
       </div>
 
+      {/* Authoritative Bidirectional Synchronization Status Panel */}
+      {syncStatus && (
+        <div
+          style={{
+            background: '#141414',
+            border: '1px solid #222',
+            borderRadius: '6px',
+            padding: '1.15rem 1.25rem',
+            marginBottom: '1.75rem',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '0.9rem' }}>
+            <span
+              style={{
+                fontSize: '0.75rem',
+                fontWeight: 800,
+                letterSpacing: '0.08em',
+                color: '#aaa',
+                textTransform: 'uppercase',
+              }}
+            >
+              EXCEL MASTER SYNCHRONIZATION STATUS
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+              <span
+                style={{
+                  fontSize: '0.68rem',
+                  fontWeight: 800,
+                  padding: '0.2rem 0.55rem',
+                  borderRadius: '3px',
+                  fontFamily: 'monospace',
+                  background: syncStatus.sync_status === 'IN_SYNC' ? '#122217' : syncStatus.sync_status === 'ERROR' || syncStatus.sync_status === 'CONFLICT' ? '#241212' : '#262111',
+                  border: `1px solid ${syncStatus.sync_status === 'IN_SYNC' ? '#22543d' : syncStatus.sync_status === 'ERROR' || syncStatus.sync_status === 'CONFLICT' ? '#5c2323' : '#543d28'}`,
+                  color: syncStatus.sync_status === 'IN_SYNC' ? '#86efac' : syncStatus.sync_status === 'ERROR' || syncStatus.sync_status === 'CONFLICT' ? '#fca5a5' : '#fde047',
+                }}
+              >
+                {syncStatus.sync_status || 'INITIALIZED'} · REV {syncStatus.sync_revision ?? 1}
+              </span>
+              {onSyncNow && (
+                <button
+                  type="button"
+                  disabled={syncingNow}
+                  onClick={onSyncNow}
+                  style={{
+                    padding: '0.32rem 0.7rem',
+                    background: '#1e1e1e',
+                    border: '1px solid #333',
+                    color: '#fff',
+                    borderRadius: '3px',
+                    cursor: syncingNow ? 'wait' : 'pointer',
+                    fontSize: '0.7rem',
+                    fontWeight: 700,
+                  }}
+                >
+                  {syncingNow ? 'SYNCING...' : 'SYNC NOW'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '0.65rem', marginBottom: '0.75rem' }}>
+            <div style={{ background: '#191919', border: '1px solid #262626', padding: '0.55rem 0.7rem', borderRadius: '4px' }}>
+              <div style={{ fontSize: '0.64rem', color: '#888' }}>FILE WATCHER</div>
+              <div style={{ fontSize: '0.8rem', fontWeight: 800, color: syncStatus.watcher?.running ? '#86efac' : '#ccc', fontFamily: 'monospace', marginTop: '0.15rem' }}>
+                {syncStatus.watcher?.running ? `ACTIVE (${syncStatus.watcher?.state || 'IDLE'})` : syncStatus.watcher?.state || 'STANDBY'}
+              </div>
+            </div>
+            <div style={{ background: '#191919', border: '1px solid #262626', padding: '0.55rem 0.7rem', borderRadius: '4px' }}>
+              <div style={{ fontSize: '0.64rem', color: '#888' }}>COPIES MATCH</div>
+              <div style={{ fontSize: '0.8rem', fontWeight: 800, color: syncStatus.copies_in_sync ? '#86efac' : '#fbbf24', fontFamily: 'monospace', marginTop: '0.15rem' }}>
+                {syncStatus.copies_in_sync ? 'IDENTICAL SHA-256' : 'MIRROR PENDING'}
+              </div>
+            </div>
+            <div style={{ background: '#191919', border: '1px solid #262626', padding: '0.55rem 0.7rem', borderRadius: '4px' }}>
+              <div style={{ fontSize: '0.64rem', color: '#888' }}>PENDING / CONFLICTS</div>
+              <div style={{ fontSize: '0.8rem', fontWeight: 800, color: syncStatus.conflict_count > 0 ? '#fca5a5' : '#fff', fontFamily: 'monospace', marginTop: '0.15rem' }}>
+                {syncStatus.pending_changes ?? 0} pending · {syncStatus.conflict_count ?? 0} conflict(s)
+              </div>
+            </div>
+            <div style={{ background: '#191919', border: '1px solid #262626', padding: '0.55rem 0.7rem', borderRadius: '4px' }}>
+              <div style={{ fontSize: '0.64rem', color: '#888' }}>LAST SYNC</div>
+              <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#ddd', fontFamily: 'monospace', marginTop: '0.15rem' }}>
+                {syncStatus.last_sync_at
+                  ? `${new Date(syncStatus.last_sync_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}${syncStatus.last_latency_ms ? ` (${syncStatus.last_latency_ms}ms)` : ''}`
+                  : 'Not yet recorded'}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ fontSize: '0.7rem', color: '#777', fontFamily: 'monospace', lineHeight: 1.55, wordBreak: 'break-all' }}>
+            <div>Admin Master: {syncStatus.workbooks?.admin_master?.path}</div>
+            <div>Managed Copy: {syncStatus.workbooks?.managed_active?.path}</div>
+          </div>
+          {syncStatus.last_error && (
+            <div style={{ marginTop: '0.6rem', padding: '0.5rem 0.7rem', background: '#241212', border: '1px solid #5c2323', borderRadius: '4px', color: '#fca5a5', fontSize: '0.74rem' }}>
+              Last Sync Error: {syncStatus.last_error}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Data Management Quick Actions */}
       <h3
         style={{
@@ -319,7 +427,7 @@ export default function HostelDataOverviewTab({ overview, loading, onSelectTab }
           {
             tab: 'students',
             title: 'Manage Hostel Students',
-            desc: 'Search residents across 49 sheets, edit biometric IDs, transfer hostel wings, review history, or deactivate departed students.',
+            desc: `Search residents across ${db.active_operational_worksheets ?? wb.sheet_count ?? 0} active sheets, edit biometric IDs, transfer wings, review history, or deactivate departed students.`,
             icon: <Users size={18} color="#fff" />,
           },
           {
