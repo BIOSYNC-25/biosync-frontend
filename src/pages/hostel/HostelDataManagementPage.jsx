@@ -9,6 +9,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useHostelSyncMonitor } from '../../utils/useHostelSyncMonitor';
 import { HostelAlert } from '../../components/HostelShared';
 import HostelDataOverviewTab from '../../components/hostel/HostelDataOverviewTab';
 import HostelStudentsTab from '../../components/hostel/HostelStudentsTab';
@@ -52,6 +53,7 @@ export default function HostelDataManagementPage() {
     worksheet_name: '',
     academic_year_id: '',
     attendance_status: '',
+    include_inactive: false,
   });
   const [debouncedStudentSearch, setDebouncedStudentSearch] = useState('');
 
@@ -115,10 +117,14 @@ export default function HostelDataManagementPage() {
     setStudentsLoading(true);
     try {
       const params = new URLSearchParams({
-        is_active: 'true',
         limit: String(studentLimit),
         offset: String((studentPage - 1) * studentLimit),
       });
+      if (studentFilters.include_inactive) {
+        params.set('include_inactive', 'true');
+      } else {
+        params.set('is_active', 'true');
+      }
       if (debouncedStudentSearch.trim()) params.set('search', debouncedStudentSearch.trim());
       if (studentFilters.hostel_group) params.set('hostel_group', studentFilters.hostel_group);
       if (studentFilters.department) params.set('department', studentFilters.department);
@@ -144,6 +150,7 @@ export default function HostelDataManagementPage() {
     studentFilters.worksheet_name,
     studentFilters.academic_year_id,
     studentFilters.attendance_status,
+    studentFilters.include_inactive,
   ]);
 
   const loadAudit = useCallback(async () => {
@@ -189,12 +196,42 @@ export default function HostelDataManagementPage() {
     else if (activeTab === 'audit') loadAudit();
   }, [activeTab, loadOverview, loadStudents, loadReferenceData, loadAudit]);
 
-  const handleRefresh = () => {
+  const handleRefresh = useCallback(() => {
     setAlertError(null);
     loadReferenceData();
     if (activeTab === 'overview') loadOverview();
     else if (activeTab === 'students') loadStudents();
     else if (activeTab === 'audit') loadAudit();
+  }, [activeTab, loadReferenceData, loadOverview, loadStudents, loadAudit]);
+
+  const { syncStatus, syncingNow, triggerSyncNow } = useHostelSyncMonitor({
+    hostelApi,
+    enabled: true,
+    onRevisionChanged: () => {
+      loadReferenceData();
+      if (activeTab === 'overview') loadOverview();
+      else if (activeTab === 'students') loadStudents();
+      else if (activeTab === 'audit') loadAudit();
+    },
+  });
+
+  const handleSyncNow = async () => {
+    setAlertError(null);
+    setNotice(null);
+    try {
+      const res = await triggerSyncNow();
+      const sm = res?.summary;
+      if (sm) {
+        setNotice(
+          `Excel master synchronized (${sm.workbook_residents} residents across ${sm.workbook_sheets} sheets; +${sm.additions} / ~${sm.updates + sm.transfers} / -${sm.deactivations}).`
+        );
+      } else {
+        setNotice('Authoritative Excel master synchronization completed.');
+      }
+      handleRefresh();
+    } catch (err) {
+      setAlertError(err);
+    }
   };
 
   const handleCreateSnapshot = async () => {
@@ -295,6 +332,28 @@ export default function HostelDataManagementPage() {
         <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
           <button
             type="button"
+            disabled={syncingNow}
+            onClick={handleSyncNow}
+            title="Synchronize authoritative Excel master workbooks and SQLite now"
+            style={{
+              padding: '0.52rem 0.95rem',
+              background: '#171717',
+              border: '1px solid #3a3a3a',
+              color: '#fff',
+              borderRadius: '4px',
+              cursor: syncingNow ? 'wait' : 'pointer',
+              fontSize: '0.76rem',
+              fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.4rem',
+            }}
+          >
+            <RefreshCw size={14} className={syncingNow ? 'hostel-spin' : ''} />
+            <span>{syncingNow ? 'SYNCING...' : 'SYNC NOW'}</span>
+          </button>
+          <button
+            type="button"
             onClick={handleRefresh}
             style={{
               padding: '0.52rem 0.95rem',
@@ -382,7 +441,14 @@ export default function HostelDataManagementPage() {
 
       {/* Tab Content */}
       {activeTab === 'overview' && (
-        <HostelDataOverviewTab overview={overview} loading={overviewLoading} onSelectTab={setActiveTab} />
+        <HostelDataOverviewTab
+          overview={overview}
+          loading={overviewLoading}
+          syncStatus={syncStatus}
+          onSyncNow={handleSyncNow}
+          syncingNow={syncingNow}
+          onSelectTab={setActiveTab}
+        />
       )}
 
       {activeTab === 'students' && (

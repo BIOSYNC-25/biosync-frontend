@@ -397,6 +397,15 @@ export default function HostelStudentsTab({
             <option value="NOT_PRESENT">Confirmed Not Present</option>
             <option value="PENDING">Pending Sync</option>
           </select>
+
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.73rem', color: '#888', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={Boolean(filters.include_inactive)}
+              onChange={(e) => onChangeFilters({ ...filters, include_inactive: e.target.checked })}
+            />
+            Historical
+          </label>
         </div>
 
         <div style={{ display: 'flex', gap: '0.55rem' }}>

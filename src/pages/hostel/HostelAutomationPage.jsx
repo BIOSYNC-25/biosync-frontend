@@ -11,7 +11,11 @@ import {
   X,
 } from 'lucide-react';
 import HostelAutomationDeviceSelection from '../../components/HostelAutomationDeviceSelection';
+import HostelAutomationStatusPanel from '../../components/HostelAutomationStatusPanel';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useHostelRealtime } from '../../utils/HostelRealtimeContext';
+import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
+import { useHostelSyncMonitor } from '../../utils/useHostelSyncMonitor';
 
 const DAY_BUTTONS = [
   { id: 0, label: 'MON' },
@@ -26,11 +30,120 @@ const DAY_BUTTONS = [
 const ACTIVE_STATES = new Set([
   'QUEUED',
   'RUNNING',
-  'RECOVERY_WAIT',
   'RECOVERY_RETRY',
   'STOP_REQUESTED',
   'STOPPING',
 ]);
+
+const IST_WEEKDAY_TO_INDEX = {
+  Mon: 0,
+  Tue: 1,
+  Wed: 2,
+  Thu: 3,
+  Fri: 4,
+  Sat: 5,
+  Sun: 6,
+};
+
+const parseBackendTimestampMs = (value) => {
+  if (!value) return null;
+  const normalized = String(value).trim().replace(' ', 'T');
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+const getIstClockInfo = (nowMs = Date.now()) => {
+  try {
+    const dt = new Date(nowMs);
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(dt);
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    const dayIdx = IST_WEEKDAY_TO_INDEX[map.weekday] ?? ((dt.getDay() + 6) % 7);
+    const secsOfDay =
+      (Number(map.hour) % 24) * 3600 + Number(map.minute) * 60 + Number(map.second);
+    return { dayIdx, secsOfDay };
+  } catch {
+    const dt = new Date(nowMs);
+    return {
+      dayIdx: (dt.getDay() + 6) % 7,
+      secsOfDay: dt.getHours() * 3600 + dt.getMinutes() * 60 + dt.getSeconds(),
+    };
+  }
+};
+
+const computeHostelAutomationPollIntervalMs = (telemetryData, savedConfig, nowMs = Date.now()) => {
+  const state = String(telemetryData?.state || 'IDLE').toUpperCase();
+  if (telemetryData?.active_cycle || ACTIVE_STATES.has(state)) {
+    return 5000;
+  }
+
+  const catchupMs = parseBackendTimestampMs(telemetryData?.catchup_due_at);
+  if (catchupMs !== null) {
+    const diff = catchupMs - nowMs;
+    if (diff > 0 && diff <= 180000) {
+      return Math.max(5000, Math.min(180000, diff + 1500));
+    }
+    if (diff <= 0 && diff >= -20000) {
+      return 5000;
+    }
+  }
+
+  if (state === 'RECOVERY_WAIT') {
+    const nextCheckMs = parseBackendTimestampMs(telemetryData?.next_check_at);
+    if (nextCheckMs !== null) {
+      const diff = nextCheckMs - nowMs;
+      if (diff > 0 && diff <= 60000) {
+        return Math.max(5000, Math.min(60000, diff + 1500));
+      }
+      if (diff <= 0 && diff >= -20000) {
+        return 5000;
+      }
+    }
+    return 60000;
+  }
+
+  if (
+    savedConfig?.requested_enabled &&
+    Array.isArray(savedConfig.retrieval_times) &&
+    savedConfig.retrieval_times.length > 0
+  ) {
+    const allowedDays = new Set(Array.isArray(savedConfig.active_days) ? savedConfig.active_days : []);
+    const { dayIdx, secsOfDay } = getIstClockInfo(nowMs);
+    let nearestFutureMs = null;
+
+    for (let dayOffset = 0; dayOffset <= 1; dayOffset += 1) {
+      const checkDay = (dayIdx + dayOffset) % 7;
+      if (!allowedDays.has(checkDay)) continue;
+
+      for (const slot of savedConfig.retrieval_times) {
+        const m = /^(\d{2}):(\d{2})$/.exec(String(slot || '').trim());
+        if (!m) continue;
+        const slotSecs = Number(m[1]) * 3600 + Number(m[2]) * 60;
+        const diffMs = (dayOffset * 86400 + slotSecs - secsOfDay) * 1000;
+
+        if (dayOffset === 0 && diffMs <= 0 && diffMs >= -20000 && telemetryData?.latest_schedule_slot !== slot) {
+          return 5000;
+        }
+        if (diffMs > 0 && (nearestFutureMs === null || diffMs < nearestFutureMs)) {
+          nearestFutureMs = diffMs;
+        }
+      }
+    }
+
+    if (nearestFutureMs !== null && nearestFutureMs <= 180000) {
+      return Math.max(5000, Math.min(180000, nearestFutureMs + 1500));
+    }
+  }
+
+  return 180000;
+};
 
 function formatIstTimestamp(iso) {
   if (!iso) return 'NEVER';
@@ -67,6 +180,7 @@ function getBadgeStyle(tone) {
 
 export default function HostelAutomationPage() {
   const { hostelApi } = useHostelAuth();
+  const realtime = useHostelRealtime();
 
   const [loading, setLoading] = useState(true);
   const [config, setConfig] = useState(null);
@@ -98,14 +212,15 @@ export default function HostelAutomationPage() {
   const [scopeFeedback, setScopeFeedback] = useState(null);
   const [staleTelemetry, setStaleTelemetry] = useState(false);
   const [refreshingTelemetry, setRefreshingTelemetry] = useState(false);
+  const [bootstrapConfirmed, setBootstrapConfirmed] = useState(false);
 
   const isMountedRef = useRef(true);
-  const pollInFlightRef = useRef(false);
-  const pollTimerRef = useRef(null);
-  const activeStateRef = useRef(false);
+  const configRef = useRef(null);
+  const telemetryRef = useRef(null);
 
   const applyServerConfig = useCallback((cfg) => {
     if (!cfg) return;
+    configRef.current = cfg;
     setConfig(cfg);
     setRequestedEnabled(Boolean(cfg.requested_enabled));
     setRunTimes(Array.isArray(cfg.retrieval_times) ? [...cfg.retrieval_times] : []);
@@ -124,12 +239,17 @@ export default function HostelAutomationPage() {
       const data = await hostelApi.get('/api/automation/bootstrap');
       if (!isMountedRef.current) return;
       applyServerConfig(data.config);
+      telemetryRef.current = data.telemetry;
       setTelemetry(data.telemetry);
       setScopeData(data.device_scope);
       setStaleTelemetry(false);
+      setBootstrapConfirmed(true);
       setLoading(false);
     } catch (err) {
       if (!isMountedRef.current) return;
+      if (telemetryRef.current || configRef.current) {
+        setStaleTelemetry(true);
+      }
       setBanner({
         type: 'error',
         text: err?.message || 'Failed to load automation control configuration.',
@@ -138,24 +258,55 @@ export default function HostelAutomationPage() {
     }
   }, [hostelApi, applyServerConfig]);
 
-  const refreshTelemetryOnly = useCallback(
+  const fetchAutomationStatus = useCallback(
     async ({ signal } = {}) => {
-      if (pollInFlightRef.current) return;
-      pollInFlightRef.current = true;
-      try {
-        const nextTelemetry = await hostelApi.get('/api/automation/status', { signal });
-        if (!isMountedRef.current) return;
-        setTelemetry(nextTelemetry);
-        setStaleTelemetry(false);
-      } catch (err) {
-        if (!isMountedRef.current || err?.name === 'AbortError') return;
-        setStaleTelemetry(true);
-      } finally {
-        pollInFlightRef.current = false;
-      }
+      const nextTelemetry = await hostelApi.get('/api/automation/status', { signal });
+      if (!isMountedRef.current) return nextTelemetry;
+      telemetryRef.current = nextTelemetry;
+      setTelemetry(nextTelemetry);
+      setStaleTelemetry(false);
+      return nextTelemetry;
     },
     [hostelApi]
   );
+
+  const {
+    connectionState: pollConnectionState,
+    refreshNow: refreshTelemetryNow,
+    reschedule: rescheduleTelemetryPoll,
+  } = useAdaptivePolling({
+    fetcher: fetchAutomationStatus,
+    getIntervalMs: () => {
+      const tel = telemetryRef.current;
+      const st = String(tel?.state || '').toUpperCase();
+      const activeOrRecovering =
+        ACTIVE_STATES.has(st) || st === 'RECOVERY_WAIT' || Boolean(tel?.active_cycle);
+      if (realtime?.connectionMode === 'SSE_LIVE' && !activeOrRecovering) {
+        return null; // Idle status updates delivered via SSE AUTOMATION_UPDATED
+      }
+      return computeHostelAutomationPollIntervalMs(tel, configRef.current);
+    },
+    enabled: bootstrapConfirmed,
+    runImmediately: false,
+    pauseWhenHidden: true,
+    baseBackoffMs: 10000,
+    maxBackoffMs: 120000,
+  });
+
+  useEffect(() => {
+    if (!bootstrapConfirmed || !realtime?.subscribe) return undefined;
+    return realtime.subscribe(['AUTOMATION_UPDATED', 'SDK_JOB_UPDATED', 'REPORT_UPDATED'], () => {
+      refreshTelemetryNow();
+    });
+  }, [bootstrapConfirmed, realtime, refreshTelemetryNow]);
+
+  const refreshTelemetryOnly = useCallback(async () => {
+    try {
+      await refreshTelemetryNow();
+    } catch {
+      if (isMountedRef.current) setStaleTelemetry(true);
+    }
+  }, [refreshTelemetryNow]);
 
   const refreshScope = useCallback(async () => {
     try {
@@ -169,40 +320,37 @@ export default function HostelAutomationPage() {
     }
   }, [hostelApi]);
 
+  useHostelSyncMonitor({
+    hostelApi,
+    enabled: bootstrapConfirmed,
+    onDeviceRegistryChanged: () => {
+      refreshScope();
+      refreshTelemetryNow();
+    },
+    onRevisionChanged: () => {
+      refreshTelemetryNow();
+    },
+  });
+
   const isCycleActive = useMemo(() => {
     if (telemetry?.active_cycle) return true;
     const st = (telemetry?.state || '').toUpperCase();
-    return ACTIVE_STATES.has(st);
+    return ACTIVE_STATES.has(st) || st === 'RECOVERY_WAIT';
   }, [telemetry]);
-
-  useEffect(() => {
-    activeStateRef.current = isCycleActive;
-  }, [isCycleActive]);
 
   useEffect(() => {
     isMountedRef.current = true;
     loadBootstrap();
-
-    const controller = new AbortController();
-    const scheduleNext = () => {
-      const delayMs = activeStateRef.current ? 2500 : 10000;
-      pollTimerRef.current = setTimeout(async () => {
-        await refreshTelemetryOnly({ signal: controller.signal });
-        if (isMountedRef.current) {
-          scheduleNext();
-        }
-      }, delayMs);
-    };
-    scheduleNext();
-
     return () => {
       isMountedRef.current = false;
-      controller.abort();
-      if (pollTimerRef.current) {
-        clearTimeout(pollTimerRef.current);
-      }
     };
-  }, [loadBootstrap, refreshTelemetryOnly]);
+  }, [loadBootstrap]);
+
+  useEffect(() => {
+    if (bootstrapConfirmed) {
+      rescheduleTelemetryPoll();
+    }
+  }, [bootstrapConfirmed, telemetry?.state, config?.revision, realtime?.connectionMode, rescheduleTelemetryPoll]);
 
   const scheduleDirty = useMemo(() => {
     if (!config) return false;
@@ -1316,7 +1464,7 @@ export default function HostelAutomationPage() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-            {staleTelemetry && (
+            {(staleTelemetry || pollConnectionState.isStale) && (
               <span
                 style={{
                   fontSize: '0.67rem',
@@ -1327,8 +1475,12 @@ export default function HostelAutomationPage() {
                   border: '1px solid #92400e',
                   color: '#fcd34d',
                 }}
+                title={pollConnectionState.lastError || 'Backend unreachable; retaining last verified telemetry'}
               >
                 STALE TELEMETRY
+                {pollConnectionState.nextRetryMs
+                  ? ` (RETRY ~${Math.round(pollConnectionState.nextRetryMs / 1000)}S)`
+                  : ''}
               </span>
             )}
             <span
@@ -1426,255 +1578,8 @@ export default function HostelAutomationPage() {
             </div>
           )}
 
-          {/* 6 Telemetry Metric Cards */}
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))',
-              gap: '0.75rem',
-            }}
-          >
-            {[
-              {
-                label: 'DAILY COVERAGE',
-                value: `${telemetry?.daily_covered_count ?? 0} / ${telemetry?.daily_known_count ?? 0}`,
-                accent: '#fff',
-              },
-              {
-                label: 'NEVER FETCHED TODAY',
-                value: telemetry?.daily_uncovered_count ?? 0,
-                accent: (telemetry?.daily_uncovered_count ?? 0) > 0 ? '#d1d5db' : '#888',
-              },
-              {
-                label: 'LATEST PENDING',
-                value: telemetry?.latest_schedule_pending_count ?? 0,
-                accent: (telemetry?.latest_schedule_pending_count ?? 0) > 0 ? '#f87171' : '#fff',
-              },
-              {
-                label: 'DAILY RETRIES',
-                value: `${telemetry?.retry_count ?? 0} ${retryTargetText}`,
-                accent: '#e5e7eb',
-              },
-              {
-                label: 'TOTAL DEVICES',
-                value: `${telemetry?.total_selected_devices ?? 0} / ${telemetry?.registered_devices_count ?? 0}`,
-                accent: '#e5e7eb',
-              },
-              {
-                label: 'NO LOG',
-                value: telemetry?.no_log_count ?? 0,
-                accent: '#d1d5db',
-              },
-            ].map((card) => (
-              <div
-                key={card.label}
-                style={{
-                  background: '#0a0a0a',
-                  border: '1px solid #222',
-                  borderRadius: '2px',
-                  padding: '0.85rem 1rem',
-                }}
-              >
-                <div
-                  style={{
-                    fontSize: '0.62rem',
-                    fontWeight: 800,
-                    letterSpacing: '0.1em',
-                    color: '#777',
-                    textTransform: 'uppercase',
-                    marginBottom: '0.35rem',
-                  }}
-                >
-                  {card.label}
-                </div>
-                <div
-                  style={{
-                    fontSize: '1.1rem',
-                    fontWeight: 900,
-                    fontFamily: 'monospace',
-                    color: card.accent,
-                  }}
-                >
-                  {card.value}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {/* Runtime Metadata Grid */}
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
-              gap: '0.75rem',
-              background: '#0a0a0a',
-              border: '1px solid #222',
-              borderRadius: '2px',
-              padding: '1rem 1.15rem',
-            }}
-          >
-            {[
-              { label: 'EXECUTION STATUS', value: telemetry?.execution_status || 'IDLE' },
-              { label: 'SCHEDULER STATE', value: telemetry?.scheduler_status || 'UNKNOWN' },
-              { label: 'CURRENT WORK DATE', value: telemetry?.current_work_date || '-' },
-              { label: 'TRIGGER SOURCE', value: telemetry?.trigger || '-' },
-              { label: 'LAST FETCH COMPLETED', value: formatIstTimestamp(telemetry?.last_fetch_completed_at) },
-              { label: 'LAST COMBINE SHEETS', value: formatIstTimestamp(telemetry?.last_combine_completed_at) },
-              { label: 'NEXT SCHEDULED RUN', value: formatIstTimestamp(telemetry?.next_scheduled_run) },
-              { label: 'TELEMETRY UPDATED', value: formatIstTimestamp(telemetry?.telemetry_generated_at) },
-            ].map((meta) => (
-              <div key={meta.label}>
-                <div style={{ fontSize: '0.62rem', fontWeight: 800, letterSpacing: '0.1em', color: '#777' }}>
-                  {meta.label}
-                </div>
-                <div style={{ fontSize: '0.78rem', fontFamily: 'monospace', color: '#e5e7eb', marginTop: '0.2rem' }}>
-                  {meta.value}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {/* Detail Device Lists */}
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))',
-              gap: '0.85rem',
-            }}
-          >
-            {/* Latest Pending Devices */}
-            <div style={{ background: '#0a0a0a', border: '1px solid #222', borderRadius: '2px', padding: '1rem' }}>
-              <div
-                style={{
-                  fontSize: '0.67rem',
-                  fontWeight: 800,
-                  letterSpacing: '0.1em',
-                  color: '#fca5a5',
-                  marginBottom: '0.55rem',
-                  textTransform: 'uppercase',
-                }}
-              >
-                LATEST PENDING DEVICES
-              </div>
-              {telemetry?.latest_schedule_pending_devices?.length ? (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
-                  {telemetry.latest_schedule_pending_devices.map((name) => (
-                    <span
-                      key={name}
-                      style={{
-                        padding: '0.26rem 0.55rem',
-                        background: '#221111',
-                        border: '1px solid #7f1d1d',
-                        color: '#fca5a5',
-                        fontSize: '0.72rem',
-                        fontWeight: 700,
-                        borderRadius: '2px',
-                      }}
-                    >
-                      {name}
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <div style={{ fontSize: '0.75rem', color: '#777' }}>
-                  No pending devices in latest cycle.
-                </div>
-              )}
-            </div>
-
-            {/* Never Fetched Today */}
-            <div style={{ background: '#0a0a0a', border: '1px solid #222', borderRadius: '2px', padding: '1rem' }}>
-              <div
-                style={{
-                  fontSize: '0.67rem',
-                  fontWeight: 800,
-                  letterSpacing: '0.1em',
-                  color: '#9ca3af',
-                  marginBottom: '0.55rem',
-                  textTransform: 'uppercase',
-                }}
-              >
-                NEVER FETCHED TODAY
-              </div>
-              {telemetry?.daily_uncovered_devices?.length ? (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
-                  {telemetry.daily_uncovered_devices.map((name) => (
-                    <span
-                      key={name}
-                      style={{
-                        padding: '0.26rem 0.55rem',
-                        background: '#1a1a1a',
-                        border: '1px solid #333',
-                        color: '#d1d5db',
-                        fontSize: '0.72rem',
-                        borderRadius: '2px',
-                      }}
-                    >
-                      {name}
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <div style={{ fontSize: '0.75rem', color: '#777' }}>
-                  All selected devices covered today.
-                </div>
-              )}
-            </div>
-
-            {/* No Log & Failure Classifications */}
-            <div style={{ background: '#0a0a0a', border: '1px solid #222', borderRadius: '2px', padding: '1rem' }}>
-              <div
-                style={{
-                  fontSize: '0.67rem',
-                  fontWeight: 800,
-                  letterSpacing: '0.1em',
-                  color: '#9ca3af',
-                  marginBottom: '0.55rem',
-                  textTransform: 'uppercase',
-                }}
-              >
-                NO LOG & FAILURE CLASSIFICATIONS
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginBottom: '0.5rem' }}>
-                {(telemetry?.no_log_devices || []).map((name) => (
-                  <span
-                    key={`nolog-${name}`}
-                    style={{
-                      padding: '0.26rem 0.55rem',
-                      background: '#161616',
-                      border: '1px solid #2e2e2e',
-                      color: '#d1d5db',
-                      fontSize: '0.72rem',
-                      borderRadius: '2px',
-                    }}
-                  >
-                    NO LOG: {name}
-                  </span>
-                ))}
-                {(telemetry?.failure_classifications || []).map((fc) => (
-                  <span
-                    key={`fc-${fc.classification}`}
-                    style={{
-                      padding: '0.26rem 0.55rem',
-                      background: '#221111',
-                      border: '1px solid #7f1d1d',
-                      color: '#fca5a5',
-                      fontSize: '0.72rem',
-                      fontFamily: 'monospace',
-                      borderRadius: '2px',
-                    }}
-                  >
-                    {fc.classification}: {fc.count}
-                  </span>
-                ))}
-              </div>
-              {!(telemetry?.no_log_devices?.length || telemetry?.failure_classifications?.length) && (
-                <div style={{ fontSize: '0.75rem', color: '#777' }}>
-                  No zero-log notices or failure classifications recorded.
-                </div>
-              )}
-            </div>
-          </div>
+          {/* Academic-style Rich Automation Status & Daily Preparation Dashboard */}
+          <HostelAutomationStatusPanel telemetry={telemetry} config={config} />
         </div>
       </section>
     </div>

@@ -44,9 +44,23 @@ export default function HostelClassesTab({
   const [modalError, setModalError] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
+  const dynamicHostelTabs = Array.from(
+    new Set(
+      (showHistorical
+        ? worksheets.map((w) => w.hostel_group_code)
+        : [
+            ...(hostelGroups || []).filter((g) => g.is_active).map((g) => g.code),
+            ...worksheets
+              .filter((w) => w.is_operational !== false && w.is_active !== false)
+              .map((w) => w.hostel_group_code),
+          ]
+      ).filter(Boolean)
+    )
+  ).sort();
+
   const filtered = worksheets.filter((w) => {
-    if (!w.is_active) return false;
-    if (!showHistorical && w.is_historical_only) return false;
+    const isOperational = w.is_operational !== false && w.is_active !== false;
+    if (!showHistorical && !isOperational) return false;
     if (hostelFilter !== 'ALL' && w.hostel_group_code !== hostelFilter) return false;
     if (search.trim() && !w.worksheet_name.toLowerCase().includes(search.trim().toLowerCase())) return false;
     return true;
@@ -141,7 +155,7 @@ export default function HostelClassesTab({
       {/* Filter Toolbar */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.25rem', gap: '0.8rem', flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
-          {['ALL', 'BH1', 'BH2', 'GH1', 'GH2'].map((hg) => (
+          {['ALL', ...dynamicHostelTabs].map((hg) => (
             <button
               key={hg}
               type="button"
@@ -186,7 +200,7 @@ export default function HostelClassesTab({
 
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.75rem', color: '#888', cursor: 'pointer', marginLeft: '0.4rem' }}>
             <input type="checkbox" checked={showHistorical} onChange={(e) => setShowHistorical(e.target.checked)} />
-            Show Historical-Only ({worksheets.filter((w) => w.is_historical_only).length})
+            Show Historical-Only ({worksheets.filter((w) => w.is_historical_only || w.is_active === false).length})
           </label>
         </div>
 

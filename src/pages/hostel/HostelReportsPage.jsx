@@ -41,9 +41,9 @@ export default function HostelReportsPage() {
     setError(null);
     try {
       const [ov, filesRes, jobsRes] = await Promise.all([
-        hostelApi.get('/api/reports/overview'),
-        hostelApi.get('/api/reports/files?include_superseded=true&limit=25'),
-        hostelApi.get('/api/reports/jobs?limit=20'),
+        hostelApi.get('/api/reports/overview?compact=true'),
+        hostelApi.get('/api/reports/files?include_superseded=true&limit=25&compact=true'),
+        hostelApi.get('/api/reports/jobs?limit=20&compact=true'),
       ]);
       setOverview(ov);
       setReports(filesRes.items || []);

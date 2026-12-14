@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Play, RefreshCw, Save, StopCircle } from 'lucide-react';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useHostelRealtime } from '../../utils/HostelRealtimeContext';
+import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
 import {
   HostelAlert,
   HostelBadge,
@@ -12,7 +14,8 @@ import {
 
 export default function HostelSyncPage() {
   const { hostelApi } = useHostelAuth();
-  const pollTimerRef = useRef(null);
+  const realtime = useHostelRealtime();
+  const [trackedJobId, setTrackedJobId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
@@ -32,8 +35,8 @@ export default function HostelSyncPage() {
       const [cfg, devList, st, hist, failed] = await Promise.all([
         hostelApi.get('/api/dashboard/config'),
         hostelApi.get('/api/devices'),
-        hostelApi.get('/api/sync/status'),
-        hostelApi.get('/api/sync/history?limit=15&offset=0'),
+        hostelApi.get('/api/sync/status?compact=true'),
+        hostelApi.get('/api/sync/history?limit=15&offset=0&compact=true'),
         hostelApi.get('/api/sync/failed-devices'),
       ]);
       setConfig(cfg);
@@ -41,6 +44,9 @@ export default function HostelSyncPage() {
       setSyncStatus(st);
       setHistory(hist);
       setFailedDevices(failed);
+      if (st?.active_job && ['QUEUED', 'RUNNING', 'CANCELLATION_REQUESTED'].includes(st.active_job.status)) {
+        setTrackedJobId(st.active_job.id);
+      }
     } catch (err) {
       setError(err);
     } finally {
@@ -48,33 +54,52 @@ export default function HostelSyncPage() {
     }
   }, [hostelApi]);
 
+  const fetchTrackedSyncJob = useCallback(
+    async ({ signal } = {}) => {
+      if (!trackedJobId) return null;
+      const job = await hostelApi.get(`/api/sync/status/${encodeURIComponent(trackedJobId)}`, { signal });
+      if (!job) return job;
+      setSyncStatus((prev) => ({
+        ...(prev || {}),
+        active_job: job,
+        latest_job: job,
+        is_running: job.status === 'RUNNING' || job.status === 'QUEUED',
+      }));
+      if (!['QUEUED', 'RUNNING', 'CANCELLATION_REQUESTED'].includes(job.status)) {
+        setTrackedJobId(null);
+        loadSyncState();
+      }
+      return job;
+    },
+    [hostelApi, trackedJobId, loadSyncState]
+  );
+
+  useAdaptivePolling({
+    fetcher: fetchTrackedSyncJob,
+    getIntervalMs: () => (realtime?.connectionMode === 'SSE_LIVE' ? 15000 : 3500),
+    enabled: Boolean(trackedJobId),
+    runImmediately: false,
+    pauseWhenHidden: true,
+    baseBackoffMs: 10000,
+    maxBackoffMs: 120000,
+  });
+
+  useEffect(() => {
+    if (!trackedJobId || !realtime?.subscribe) return undefined;
+    return realtime.subscribe(['SDK_JOB_UPDATED'], ({ payload }) => {
+      if (!payload?.job_id || payload.job_id === trackedJobId) {
+        fetchTrackedSyncJob();
+      }
+    });
+  }, [trackedJobId, realtime, fetchTrackedSyncJob]);
+
   useEffect(() => {
     loadSyncState();
-    return () => {
-      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
-    };
   }, [loadSyncState]);
 
-  const pollJob = useCallback(
-    (jobId) => {
-      if (pollTimerRef.current) clearInterval(pollTimerRef.current);
-      pollTimerRef.current = setInterval(async () => {
-        try {
-          const job = await hostelApi.get(`/api/sync/status/${encodeURIComponent(jobId)}`);
-          setSyncStatus((prev) => ({ ...(prev || {}), active_job: job, latest_job: job, is_running: job.status === 'RUNNING' || job.status === 'QUEUED' }));
-          if (!['QUEUED', 'RUNNING', 'CANCELLATION_REQUESTED'].includes(job.status)) {
-            clearInterval(pollTimerRef.current);
-            pollTimerRef.current = null;
-            loadSyncState();
-          }
-        } catch {
-          clearInterval(pollTimerRef.current);
-          pollTimerRef.current = null;
-        }
-      }, 2000);
-    },
-    [hostelApi, loadSyncState]
-  );
+  const pollJob = useCallback((jobId) => {
+    setTrackedJobId(jobId);
+  }, []);
 
   const handleSaveConfig = async (e) => {
     e.preventDefault();
@@ -174,7 +199,7 @@ export default function HostelSyncPage() {
       {!livePermitted && (
         <HostelSafetyBanner
           flags={['LIVE_PROCESSING_ENABLED=false', 'HARDWARE_EXECUTION_AUTHORIZED=false']}
-          title="Live Hardware Sync Execution Restricted"
+          title="Live Hardware Sync Execution Disabled in Backend Configuration"
         />
       )}
 
