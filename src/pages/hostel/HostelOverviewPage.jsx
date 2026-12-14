@@ -196,11 +196,21 @@ export default function HostelOverviewPage() {
   );
 
   const realtime = useHostelRealtime();
+  const isAnyExecutionRunning = Boolean(
+    trackedJobId ||
+      syncStatus?.is_running ||
+      syncStatus?.latest_running_execution?.is_running
+  );
 
   const { connectionState: sdkPollConnection } = useAdaptivePolling({
-    fetcher: pollActiveJobOnce,
+    fetcher: async ({ signal } = {}) => {
+      if (trackedJobId) {
+        return pollActiveJobOnce({ signal });
+      }
+      return loadAll({ preserveForm: true, silent: true });
+    },
     getIntervalMs: () => (realtime?.connectionMode === 'SSE_LIVE' ? 15000 : 3500),
-    enabled: Boolean(trackedJobId),
+    enabled: isAnyExecutionRunning,
     runImmediately: false,
     pauseWhenHidden: true,
     baseBackoffMs: 10000,
@@ -208,13 +218,18 @@ export default function HostelOverviewPage() {
   });
 
   useEffect(() => {
-    if (!trackedJobId || !realtime?.subscribe) return undefined;
-    return realtime.subscribe(['SDK_JOB_UPDATED'], ({ payload }) => {
-      if (!payload?.job_id || payload.job_id === trackedJobId) {
-        pollActiveJobOnce();
+    if (!realtime?.subscribe) return undefined;
+    return realtime.subscribe(
+      ['SDK_JOB_UPDATED', 'AUTOMATION_UPDATED', 'REPORT_UPDATED'],
+      ({ payload }) => {
+        if (trackedJobId && (!payload?.job_id || payload.job_id === trackedJobId)) {
+          pollActiveJobOnce();
+        } else {
+          loadAll({ preserveForm: true, silent: true });
+        }
       }
-    });
-  }, [trackedJobId, realtime, pollActiveJobOnce]);
+    );
+  }, [trackedJobId, realtime, pollActiveJobOnce, loadAll]);
 
   useHostelSyncMonitor({
     hostelApi,
@@ -569,8 +584,17 @@ export default function HostelOverviewPage() {
     syncStatus?.active_job && ACTIVE_JOB_STATUSES.has(syncStatus.active_job.status)
       ? syncStatus.active_job
       : null;
+  const runningExecution = syncStatus?.latest_running_execution || null;
+  const completedExecution = syncStatus?.latest_completed_execution || null;
+  const currentDayExecution = syncStatus?.latest_current_day_execution || null;
+  const historicalExecution = syncStatus?.latest_historical_execution || null;
   const activeOrLatestJob =
     activeJob || syncStatus?.latest_job || overview?.last_completed_job || null;
+  const unifiedActiveOrLatest =
+    (runningExecution?.is_running ? runningExecution : null) ||
+    completedExecution ||
+    currentDayExecution ||
+    null;
   const executionSummary =
     failedDevices?.execution_summary ||
     activeOrLatestJob?.coverage_summary?.execution_summary ||
@@ -1000,14 +1024,85 @@ export default function HostelOverviewPage() {
             </div>
           </div>
 
-          {/* Live / Latest Execution Inline Progress Strip (only when an execution exists) */}
-          {activeOrLatestJob && (
+          {/* Unified Live / Latest Execution Strip (Manual + Scheduled + Recovery) */}
+          {(activeOrLatestJob || unifiedActiveOrLatest) && (() => {
+            const dispTrigger =
+              activeOrLatestJob?.trigger_source ||
+              unifiedActiveOrLatest?.trigger_source ||
+              'MANUAL';
+            const dispCycleId =
+              activeOrLatestJob?.cycle_id || unifiedActiveOrLatest?.cycle_id || null;
+            const dispSlot =
+              activeOrLatestJob?.slot_time_hhmm || unifiedActiveOrLatest?.slot_time_hhmm || null;
+            const dispStage =
+              activeOrLatestJob?.workflow_stage ||
+              unifiedActiveOrLatest?.workflow_stage ||
+              activeOrLatestJob?.status ||
+              unifiedActiveOrLatest?.status ||
+              'UNKNOWN';
+            const dispExcel =
+              activeOrLatestJob?.excel_verified ?? unifiedActiveOrLatest?.excel_verified ?? null;
+            const dispCombineStatus =
+              activeOrLatestJob?.combine_status ||
+              unifiedActiveOrLatest?.combine_status ||
+              null;
+            const dispTextVerified = Boolean(
+              activeOrLatestJob?.text_output_verified ??
+                unifiedActiveOrLatest?.text_output_verified
+            );
+            const dispTextStatus =
+              activeOrLatestJob?.text_output_status ||
+              unifiedActiveOrLatest?.text_output_status ||
+              null;
+            const dispDate =
+              activeOrLatestJob?.attendance_date ||
+              unifiedActiveOrLatest?.attendance_date ||
+              '—';
+            const dispFetchMode =
+              activeOrLatestJob?.fetch_mode || unifiedActiveOrLatest?.fetch_mode || 'CURRENT_DATE';
+            const dispStarted =
+              activeOrLatestJob?.started_at || unifiedActiveOrLatest?.started_at || null;
+            const dispCompleted =
+              activeOrLatestJob?.completed_at || unifiedActiveOrLatest?.completed_at || null;
+            const dispIsRunning = Boolean(
+              activeJob || runningExecution?.is_running
+            );
+            const dispId =
+              activeOrLatestJob?.id || unifiedActiveOrLatest?.job_id || dispCycleId || 'N/A';
+            const dispStatus =
+              (runningExecution?.is_running ? runningExecution.status : null) ||
+              activeOrLatestJob?.status ||
+              unifiedActiveOrLatest?.status ||
+              'IDLE';
+
+            const fmtTime = (val) => {
+              if (!val) return '—';
+              try {
+                const d = new Date(val);
+                if (Number.isNaN(d.getTime())) return String(val);
+                return `${d.toLocaleTimeString('en-IN', {
+                  timeZone: 'Asia/Kolkata',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                  hour12: false,
+                })} IST`;
+              } catch {
+                return String(val);
+              }
+            };
+
+            return (
             <div
+              data-testid="sdk-unified-execution-strip"
               style={{
                 background: '#0a0a0a',
-                border: '1px solid #222',
+                border: dispCombineStatus === 'FAILED' ? '1px solid #7f1d1d' : '1px solid #222',
                 borderRadius: '2px',
                 padding: '1rem 1.25rem',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.65rem',
               }}
             >
               <div
@@ -1017,17 +1112,37 @@ export default function HostelOverviewPage() {
                   justifyContent: 'space-between',
                   gap: '0.75rem',
                   flexWrap: 'wrap',
-                  marginBottom: activeOrLatestJob.device_results?.length ? '0.75rem' : 0,
                 }}
               >
-                <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#e5e7eb', letterSpacing: '0.05em' }}>
-                  {activeJob ? 'ACTIVE JOB' : 'LATEST EXECUTION'}:{' '}
-                  <code style={{ color: '#fff' }}>{activeOrLatestJob.id}</code> • DATE:{' '}
-                  <span style={{ color: '#fff' }}>{activeOrLatestJob.attendance_date}</span> • STATUS:{' '}
-                  <span style={{ color: activeOrLatestJob.status === 'COMPLETED' ? '#fff' : '#f87171' }}>
-                    {activeOrLatestJob.status}
-                  </span>{' '}
-                  • DEVICES: {activeOrLatestJob.completed_devices}/{activeOrLatestJob.total_devices}
+                <div style={{ fontSize: '0.72rem', fontWeight: 800, color: '#e5e7eb', letterSpacing: '0.05em', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.45rem' }}>
+                  <span>{dispIsRunning ? 'ACTIVE EXECUTION' : 'LATEST EXECUTION'}:</span>
+                  <code style={{ color: '#fff' }}>{dispId}</code>
+                  {dispCycleId && (
+                    <span style={{ padding: '0.12rem 0.42rem', background: '#171717', border: '1px solid #333', color: '#93c5fd', fontSize: '0.65rem', fontFamily: 'monospace' }}>
+                      CYCLE {dispCycleId}
+                    </span>
+                  )}
+                  <span style={{ padding: '0.12rem 0.42rem', background: '#171717', border: '1px solid #333', color: dispTrigger === 'MANUAL' ? '#e5e7eb' : '#60a5fa', fontSize: '0.65rem', fontFamily: 'monospace' }}>
+                    {dispTrigger}{dispSlot ? ` · ${dispSlot} IST` : ''}
+                  </span>
+                  <span style={{ color: '#9ca3af' }}>•</span>
+                  <span>
+                    DATE: <span style={{ color: '#fff' }}>{dispDate}</span>{' '}
+                    <span style={{ fontSize: '0.63rem', color: dispFetchMode === 'HISTORICAL_DATE' ? '#fbbf24' : '#4ade80' }}>
+                      [{dispFetchMode === 'HISTORICAL_DATE' ? 'HISTORICAL' : 'CURRENT DAY'}]
+                    </span>
+                  </span>
+                  <span style={{ color: '#9ca3af' }}>•</span>
+                  <span>
+                    STATUS:{' '}
+                    <span style={{ color: dispStatus === 'COMPLETED' ? '#4ade80' : dispIsRunning ? '#60a5fa' : '#f87171' }}>
+                      {dispStatus}
+                    </span>
+                  </span>
+                  <span style={{ color: '#9ca3af' }}>•</span>
+                  <span>
+                    STAGE: <span style={{ color: '#d1d5db' }}>{dispStage}</span>
+                  </span>
                 </div>
                 {activeJob && (
                   <button
@@ -1042,7 +1157,61 @@ export default function HostelOverviewPage() {
                 )}
               </div>
 
-              {activeOrLatestJob.device_results?.length > 0 && (
+              {/* Unified Pipeline & Count Strip */}
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: '0.85rem',
+                  fontSize: '0.68rem',
+                  fontFamily: 'monospace',
+                  color: '#9ca3af',
+                  padding: '0.45rem 0.65rem',
+                  background: '#111',
+                  border: '1px solid #1e1e1e',
+                }}
+              >
+                <span>DEVICES: <strong style={{ color: '#fff' }}>{activeOrLatestJob?.completed_devices ?? unifiedActiveOrLatest?.completed_devices ?? 0}/{activeOrLatestJob?.total_devices ?? unifiedActiveOrLatest?.total_devices ?? 0}</strong></span>
+                <span>RAW/MATCHED: <strong style={{ color: '#fff' }}>{executionSummary?.raw_buffer_records ?? unifiedActiveOrLatest?.raw_buffer_records ?? 0}/{activeOrLatestJob?.matched_resident_count ?? unifiedActiveOrLatest?.matched_resident_count ?? 0}</strong></span>
+                <span>STARTED: <strong style={{ color: '#d1d5db' }}>{fmtTime(dispStarted)}</strong></span>
+                <span>COMPLETED: <strong style={{ color: '#d1d5db' }}>{fmtTime(dispCompleted)}</strong></span>
+                <span>
+                  EXCEL:{' '}
+                  <strong style={{ color: dispExcel === true ? '#4ade80' : dispExcel === false ? '#f87171' : '#9ca3af' }}>
+                    {dispExcel === true ? 'VERIFIED' : dispExcel === false ? 'FAILED' : 'N/A'}
+                  </strong>
+                </span>
+                <span>
+                  COMBINE:{' '}
+                  <strong style={{ color: dispCombineStatus === 'COMPLETED' ? '#4ade80' : dispCombineStatus === 'FAILED' ? '#f87171' : dispCombineStatus === 'RUNNING' ? '#60a5fa' : '#9ca3af' }}>
+                    {dispCombineStatus || 'PENDING'}
+                  </strong>
+                </span>
+                <span>
+                  TEXT REPORT:{' '}
+                  <strong style={{ color: dispTextVerified ? '#4ade80' : dispTextStatus === 'FAILED' ? '#f87171' : '#9ca3af' }}>
+                    {dispTextStatus || (dispTextVerified ? 'VERIFIED' : 'PENDING')}
+                  </strong>
+                </span>
+              </div>
+
+              {/* Current-Day vs Historical Separation Context */}
+              {(currentDayExecution || historicalExecution) && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', fontSize: '0.64rem', fontFamily: 'monospace', color: '#888' }}>
+                  {currentDayExecution && (
+                    <span>
+                      CURRENT-DAY LATEST: <span style={{ color: '#d1d5db' }}>{currentDayExecution.attendance_date}</span> ({currentDayExecution.trigger_source} · {currentDayExecution.status} · Combine: {currentDayExecution.combine_status || 'N/A'})
+                    </span>
+                  )}
+                  {historicalExecution && (
+                    <span>
+                      HISTORICAL LATEST: <span style={{ color: '#fbbf24' }}>{historicalExecution.attendance_date}</span> ({historicalExecution.trigger_source} · {historicalExecution.status} · Output Preserved)
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {activeOrLatestJob?.device_results?.length > 0 && (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
                   {activeOrLatestJob.device_results.map((dr) => {
                     const isOk = dr.outcome === 'SUCCESS_WITH_RECORDS' || dr.outcome === 'SUCCESS_NO_RECORDS';
@@ -1066,7 +1235,8 @@ export default function HostelOverviewPage() {
                 </div>
               )}
             </div>
-          )}
+            );
+          })()}
 
           {/* Action Buttons (matching Academic layout) */}
           <div className="hostel-sdk-actions">
@@ -1292,6 +1462,8 @@ export default function HostelOverviewPage() {
                 <span>FAILED: {executionSummary.devices_failed ?? 0}</span>
                 <span>NO_MATCH: {executionSummary.devices_no_matching_resident_records ?? 0}</span>
                 <span>EXCEL: {executionSummary.excel_workbook_commit || 'N/A'}</span>
+                <span>COMBINE: {activeOrLatestJob?.combine_status || unifiedActiveOrLatest?.combine_status || 'N/A'}</span>
+                <span>TEXT: {activeOrLatestJob?.text_output_status || unifiedActiveOrLatest?.text_output_status || 'N/A'}</span>
               </div>
             )}
 

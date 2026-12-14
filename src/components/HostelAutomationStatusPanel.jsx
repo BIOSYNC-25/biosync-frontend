@@ -243,6 +243,29 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
     setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const selectedDiagnosticCounts = useMemo(() => {
+    const raw = Array.isArray(selectedExecution?.device_outcomes)
+      ? selectedExecution.device_outcomes
+      : [];
+    const c = { all: raw.length, ok: 0, offline: 0, no_logs: 0, warnings: 0, failed: 0 };
+    for (const row of raw) {
+      const dcat = String(row.diagnostic_category || '').toUpperCase();
+      const oc = String(row.outcome || '').toUpperCase();
+      if (dcat === 'RESIDENT_MISMATCH_WARNING' || row.is_warning_only) {
+        c.warnings += 1;
+      } else if (dcat === 'NO_LOGS') {
+        c.no_logs += 1;
+      } else if (dcat === 'OFFLINE_RETRYABLE' || oc === 'OFFLINE' || oc === 'CONNECTION_TIMEOUT') {
+        c.offline += 1;
+      } else if (dcat === 'FAILED_NON_RETRYABLE' || oc === 'SDK_ERROR' || oc === 'CLEANUP_FAILED' || oc === 'CANCELLED') {
+        c.failed += 1;
+      } else if (oc.startsWith('SUCCESS') || dcat === 'UPDATED_AND_VERIFIED' || dcat === 'ALREADY_UP_TO_DATE') {
+        c.ok += 1;
+      }
+    }
+    return c;
+  }, [selectedExecution]);
+
   const selectedDevicesRows = useMemo(() => {
     if (!selectedExecution) return [];
     const raw = Array.isArray(selectedExecution.device_outcomes)
@@ -251,21 +274,38 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
     const q = historySearch.trim().toLowerCase();
     return raw.filter((row) => {
       const oc = String(row.outcome || '').toUpperCase();
-      if (deviceFilter === 'success' && !oc.startsWith('SUCCESS')) return false;
-      if (deviceFilter === 'attention' && oc.startsWith('SUCCESS')) return false;
-      if (
-        deviceFilter === 'failed' &&
-        oc !== 'SDK_ERROR' &&
-        oc !== 'CLEANUP_FAILED' &&
-        oc !== 'OFFLINE' &&
-        oc !== 'CONNECTION_TIMEOUT'
-      ) {
-        return false;
+      const dcat = String(row.diagnostic_category || '').toUpperCase();
+      if (deviceFilter === 'success' || deviceFilter === 'ok') {
+        if (!oc.startsWith('SUCCESS') && dcat !== 'UPDATED_AND_VERIFIED' && dcat !== 'ALREADY_UP_TO_DATE') {
+          return false;
+        }
+      } else if (deviceFilter === 'attention') {
+        if (oc.startsWith('SUCCESS') && !row.is_warning_only) return false;
+      } else if (deviceFilter === 'offline') {
+        if (dcat !== 'OFFLINE_RETRYABLE' && oc !== 'OFFLINE' && oc !== 'CONNECTION_TIMEOUT') {
+          return false;
+        }
+      } else if (deviceFilter === 'no_logs') {
+        if (dcat !== 'NO_LOGS') return false;
+      } else if (deviceFilter === 'warnings') {
+        if (dcat !== 'RESIDENT_MISMATCH_WARNING' && !row.is_warning_only) return false;
+      } else if (deviceFilter === 'failed') {
+        if (
+          dcat !== 'FAILED_NON_RETRYABLE' &&
+          dcat !== 'OFFLINE_RETRYABLE' &&
+          oc !== 'SDK_ERROR' &&
+          oc !== 'CLEANUP_FAILED' &&
+          oc !== 'OFFLINE' &&
+          oc !== 'CONNECTION_TIMEOUT'
+        ) {
+          return false;
+        }
       }
       if (!q) return true;
       return (
         String(row.device_name || '').toLowerCase().includes(q) ||
-        String(row.error_classification || '').toLowerCase().includes(q)
+        String(row.error_classification || '').toLowerCase().includes(q) ||
+        String(row.diagnostic_category || '').toLowerCase().includes(q)
       );
     });
   }, [selectedExecution, deviceFilter, historySearch]);
@@ -664,6 +704,35 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
             </div>
           </div>
 
+          {/* Reconciled 7-Level Device Count Breakdown */}
+          <div
+            data-testid="automation-device-count-reconciliation"
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '0.85rem',
+              padding: '0.55rem 0.85rem',
+              background: '#0a0a0a',
+              border: '1px solid #222',
+              borderRadius: '2px',
+              fontSize: '0.66rem',
+              fontFamily: 'monospace',
+              color: '#9ca3af',
+            }}
+          >
+            <span>REGISTERED: <strong style={{ color: '#fff' }}>{counts.registered_devices ?? safeStatus.registered_devices_count ?? 0}</strong></span>
+            <span>ENABLED: <strong style={{ color: '#d1d5db' }}>{counts.enabled_devices ?? 0}</strong></span>
+            <span>ELIGIBLE: <strong style={{ color: '#4ade80' }}>{counts.eligible_devices ?? 0}</strong></span>
+            <span>SELECTED: <strong style={{ color: '#fff' }}>{counts.selected_devices ?? 0}</strong></span>
+            <span>TARGETS: <strong style={{ color: '#fff' }}>{dailyKnown}</strong></span>
+            {latestExecution && (
+              <span>
+                LATEST RUN: <strong style={{ color: '#60a5fa' }}>{latestExecution.fetched_count ?? 0}/{latestExecution.selected_count ?? dailyKnown}</strong>
+              </span>
+            )}
+            <span>COVERED TODAY: <strong style={{ color: '#4ade80' }}>{dailyCovered}/{dailyKnown}</strong></span>
+          </div>
+
           {/* Latest Execution Snapshot */}
           {latestExecution && (
             <div style={{ borderTop: '1px solid #222', paddingTop: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
@@ -673,7 +742,7 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                     LATEST EXECUTION SNAPSHOT ({latestExecution.slot_time_hhmm ? `${latestExecution.slot_time_hhmm} HRS` : latestExecution.cycle_id} · {latestExecution.trigger_source})
                   </h4>
                   <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.7rem', color: '#888' }}>
-                    Click any metric below to inspect device-wise outcomes in Execution History.
+                    Stage: {latestExecution.workflow_stage || latestExecution.status} · Excel: {latestExecution.excel_verified === true ? 'VERIFIED' : latestExecution.excel_verified === false ? 'FAILED' : 'N/A'} · Combine: {latestExecution.combine_status || 'PENDING'} · Text: {latestExecution.text_output_verified ? 'VERIFIED' : (latestExecution.text_output_status || 'PENDING')}
                   </p>
                 </div>
                 <button
@@ -699,38 +768,52 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                 </button>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '0.8rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))', gap: '0.8rem' }}>
                 <button
                   type="button"
-                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'success')}
+                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'ok')}
                   style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
                 >
-                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>FETCHED / TARGETS</div>
-                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#4ade80', fontFamily: 'monospace', margin: '0.25rem 0' }}>
-                    {latestExecution.fetched_count ?? 0} / {latestExecution.selected_count ?? dailyKnown}
+                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>UPDATED / UP-TO-DATE</div>
+                  <div style={{ fontSize: '1.3rem', fontWeight: 900, color: '#4ade80', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                    {latestExecution.devices_updated_and_verified ?? 0} / {latestExecution.devices_already_up_to_date ?? 0}
                   </div>
-                  <div style={{ fontSize: '0.62rem', color: '#4ade80', fontWeight: 700 }}>CLICK FOR SUCCEEDED DEVICES</div>
+                  <div style={{ fontSize: '0.62rem', color: '#4ade80', fontWeight: 700 }}>
+                    RESIDENTS: {latestExecution.newly_updated_residents ?? 0} NEW · {latestExecution.already_up_to_date_residents ?? 0} VERIFIED
+                  </div>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'attention')}
+                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'offline')}
                   style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
                 >
-                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>PENDING RETRIES</div>
-                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: (latestExecution.pending_count ?? 0) > 0 ? '#fbbf24' : '#888', fontFamily: 'monospace', margin: '0.25rem 0' }}>
-                    {latestExecution.pending_count ?? 0}
+                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>REQUIRING RETRIES</div>
+                  <div style={{ fontSize: '1.3rem', fontWeight: 900, color: (latestExecution.devices_requiring_retries ?? latestExecution.pending_count ?? 0) > 0 ? '#fbbf24' : '#888', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                    {latestExecution.devices_requiring_retries ?? latestExecution.pending_count ?? 0}
                   </div>
-                  <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>AWAITING RECOVERY</div>
+                  <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>OFFLINE / TIMEOUT QUEUE</div>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'all')}
+                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'warnings')}
+                  style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
+                >
+                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>WARNINGS / PARTIAL</div>
+                  <div style={{ fontSize: '1.3rem', fontWeight: 900, color: (latestExecution.devices_with_warnings ?? latestExecution.devices_partially_updated ?? 0) > 0 ? '#fbbf24' : '#888', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                    {latestExecution.devices_with_warnings ?? latestExecution.devices_partially_updated ?? 0}
+                  </div>
+                  <div style={{ fontSize: '0.62rem', color: '#9ca3af', fontWeight: 700 }}>INFO ONLY (NOT RETRIED)</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'no_logs')}
                   style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
                 >
                   <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>NO LOG DEVICES</div>
-                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#d1d5db', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                  <div style={{ fontSize: '1.3rem', fontWeight: 900, color: '#d1d5db', fontFamily: 'monospace', margin: '0.25rem 0' }}>
                     {latestExecution.no_log_count ?? 0}
                   </div>
                   <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>REACHABLE WITH 0 PUNCHES</div>
@@ -742,11 +825,21 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                   style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
                 >
                   <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>PERMANENT FAILURES</div>
-                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: (latestExecution.permanent_failure_count ?? 0) > 0 ? '#f87171' : '#888', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                  <div style={{ fontSize: '1.3rem', fontWeight: 900, color: (latestExecution.permanent_failure_count ?? 0) > 0 ? '#f87171' : '#888', fontFamily: 'monospace', margin: '0.25rem 0' }}>
                     {latestExecution.permanent_failure_count ?? 0}
                   </div>
                   <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>NON-RETRYABLE ERRORS</div>
                 </button>
+
+                <div style={CLICKABLE_CARD_STYLE}>
+                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>COMBINE &amp; TEXT OUTPUT</div>
+                  <div style={{ fontSize: '0.92rem', fontWeight: 900, color: latestExecution.text_output_verified ? '#4ade80' : latestExecution.combine_status === 'FAILED' ? '#f87171' : '#d1d5db', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                    {latestExecution.combine_status || safeStatus.last_combine_status || 'PENDING'}
+                  </div>
+                  <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>
+                    {safeStatus.last_text_output_verified || latestExecution.text_output_verified ? 'TEXT VERIFIED' : (safeStatus.last_text_output_status || 'TEXT CHECK')}
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -829,6 +922,9 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                     <th style={{ padding: '0.65rem 0.55rem' }}>Started</th>
                     <th style={{ padding: '0.65rem 0.55rem' }}>Completed</th>
                     <th style={{ padding: '0.65rem 0.55rem' }}>Status</th>
+                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Excel</th>
+                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Combine</th>
+                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Text</th>
                     <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Fetched / Pending</th>
                     <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Retries</th>
                   </tr>
@@ -867,6 +963,15 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                         <td style={{ padding: '0.62rem 0.55rem' }}>
                           <StatusPill status={exec.status} />
                         </td>
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', fontSize: '0.66rem', color: exec.excel_verified === true ? '#4ade80' : exec.excel_verified === false ? '#f87171' : '#777' }}>
+                          {exec.excel_verified === true ? 'VERIFIED' : exec.excel_verified === false ? 'FAILED' : '—'}
+                        </td>
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', fontSize: '0.66rem', color: exec.combine_status === 'COMPLETED' ? '#4ade80' : exec.combine_status === 'FAILED' ? '#f87171' : '#9ca3af' }}>
+                          {exec.combine_status || '—'}
+                        </td>
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', fontSize: '0.66rem', color: exec.text_output_verified ? '#4ade80' : exec.text_output_status === 'FAILED' ? '#f87171' : '#9ca3af' }}>
+                          {exec.text_output_verified ? 'VERIFIED' : (exec.text_output_status || '—')}
+                        </td>
                         <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', color: '#e5e7eb' }}>
                           {exec.fetched_count ?? 0} / {exec.pending_count ?? 0}
                         </td>
@@ -883,6 +988,14 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
 
           {selectedExecution && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', padding: '0.55rem 0.8rem', background: '#0a0a0a', border: '1px solid #222', fontSize: '0.67rem', fontFamily: 'monospace', color: '#9ca3af' }}>
+                <span>SDK JOB: <strong style={{ color: '#fff' }}>{selectedExecution.sdk_job_id || '—'}</strong></span>
+                <span>EXCEL COMMIT: <strong style={{ color: selectedExecution.excel_verified ? '#4ade80' : '#f87171' }}>{selectedExecution.excel_verified ? 'VERIFIED' : 'N/A'}</strong></span>
+                <span>COMBINE: <strong style={{ color: selectedExecution.combine_status === 'COMPLETED' ? '#4ade80' : '#d1d5db' }}>{selectedExecution.combine_status || '—'}</strong></span>
+                <span>TEXT FILE: <strong style={{ color: selectedExecution.text_output_verified ? '#4ade80' : '#d1d5db' }}>{selectedExecution.text_output_path || selectedExecution.text_output_status || '—'}</strong></span>
+                <span>RESIDENTS: <strong style={{ color: '#4ade80' }}>{selectedExecution.newly_updated_residents ?? 0} NEW</strong> / {selectedExecution.already_up_to_date_residents ?? 0} UP-TO-DATE</span>
+              </div>
+
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.6rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                   <Activity size={15} color="#60a5fa" />
@@ -911,12 +1024,15 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                 </div>
               </div>
 
+              {/* Categorized Diagnostics Bar (Academic parity: Warnings excluded from retry failures) */}
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
                 {[
-                  { id: 'all', label: 'All' },
-                  { id: 'success', label: 'Succeeded' },
-                  { id: 'attention', label: 'Needs Attention' },
-                  { id: 'failed', label: 'Offline / Error' },
+                  { id: 'all', label: `All (${selectedDiagnosticCounts.all})` },
+                  { id: 'ok', label: `Updated / Up-to-Date (${selectedDiagnosticCounts.ok})` },
+                  { id: 'offline', label: `Offline / Retry (${selectedDiagnosticCounts.offline})` },
+                  { id: 'no_logs', label: `No Logs (${selectedDiagnosticCounts.no_logs})` },
+                  { id: 'warnings', label: `Resident Mismatches [Info] (${selectedDiagnosticCounts.warnings})` },
+                  { id: 'failed', label: `Failures (${selectedDiagnosticCounts.failed})` },
                 ].map((f) => {
                   const active = deviceFilter === f.id;
                   return (
@@ -951,13 +1067,14 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                       <th style={{ padding: '0.68rem' }}>Device</th>
                       <th style={{ padding: '0.68rem' }}>Matched / Raw Punches</th>
                       <th style={{ padding: '0.68rem' }}>Outcome</th>
+                      <th style={{ padding: '0.68rem' }}>Device Retries</th>
                       <th style={{ padding: '0.68rem' }}>Notes / Error</th>
                     </tr>
                   </thead>
                   <tbody>
                     {selectedDevicesRows.length === 0 ? (
                       <tr>
-                        <td colSpan={5} style={{ padding: '1.5rem', textAlign: 'center', color: '#666' }}>
+                        <td colSpan={6} style={{ padding: '1.5rem', textAlign: 'center', color: '#666' }}>
                           No device results recorded or matching current filter for this cycle.
                         </td>
                       </tr>
@@ -968,9 +1085,13 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                           <td style={{ padding: '0.65rem', color: '#fff', fontWeight: 800, fontFamily: 'monospace' }}>{row.device_name}</td>
                           <td style={{ padding: '0.65rem', color: '#d1d5db', fontFamily: 'monospace' }}>
                             {row.matched_records ?? 0} / {row.raw_records ?? 0}
+                            {row.unmatched_records > 0 ? ` (${row.unmatched_records} unmatched)` : ''}
                           </td>
                           <td style={{ padding: '0.65rem' }}>
-                            <StatusPill status={row.outcome} />
+                            <StatusPill status={row.diagnostic_category || row.outcome} />
+                          </td>
+                          <td style={{ padding: '0.65rem', fontFamily: 'monospace', color: row.retry_queued ? '#fbbf24' : '#9ca3af', fontSize: '0.7rem' }}>
+                            {row.retry_label || (row.retry_queued ? 'Queued' : 'Not required')}
                           </td>
                           <td style={{ padding: '0.65rem', color: '#aaa', fontSize: '0.7rem' }}>
                             {row.error_message || row.error_classification || 'OK'}
@@ -1130,7 +1251,8 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
           { label: 'SCHEDULER STATE', value: safeStatus.scheduler_status || 'UNKNOWN' },
           { label: 'CURRENT WORK DATE', value: safeStatus.current_work_date || '—' },
           { label: 'LAST FETCH COMPLETED', value: formatIst(safeStatus.last_fetch_completed_at) },
-          { label: 'LAST COMBINE SHEETS', value: formatIst(safeStatus.last_combine_completed_at) },
+          { label: 'LAST COMBINE SHEETS', value: `${safeStatus.last_combine_status || 'N/A'} · ${formatIst(safeStatus.last_combine_completed_at)}` },
+          { label: 'TEXT OUTPUT STATUS', value: `${safeStatus.last_text_output_verified ? 'VERIFIED' : (safeStatus.last_text_output_status || 'PENDING')} · ${formatIst(safeStatus.last_text_output_updated_at)}` },
           { label: 'NEXT DAILY PREPARATION', value: formatIst(dailyPrep.next_preparation_at || dailyPrep.scheduled_for) },
           { label: 'TELEMETRY UPDATED', value: formatIst(safeStatus.telemetry_generated_at) },
         ].map((meta) => (
