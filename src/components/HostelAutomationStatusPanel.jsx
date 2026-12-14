@@ -1,0 +1,1151 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  Archive,
+  ArrowRight,
+  Calendar,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  History,
+  Info,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react';
+
+const STATUS_BADGE_THEMES = {
+  green: {
+    color: '#4ade80',
+    bg: 'rgba(74, 222, 128, 0.12)',
+    border: 'rgba(34, 197, 94, 0.45)',
+    dot: '#4ade80',
+  },
+  amber: {
+    color: '#fbbf24',
+    bg: 'rgba(251, 191, 36, 0.12)',
+    border: 'rgba(234, 179, 8, 0.45)',
+    dot: '#fbbf24',
+  },
+  blue: {
+    color: '#60a5fa',
+    bg: 'rgba(96, 165, 250, 0.12)',
+    border: 'rgba(59, 130, 246, 0.45)',
+    dot: '#60a5fa',
+  },
+  red: {
+    color: '#f87171',
+    bg: 'rgba(248, 113, 113, 0.12)',
+    border: 'rgba(239, 68, 68, 0.45)',
+    dot: '#f87171',
+  },
+  neutral: {
+    color: '#9ca3af',
+    bg: 'rgba(255, 255, 255, 0.05)',
+    border: '#333333',
+    dot: '#6b7280',
+  },
+};
+
+function isFiniteNumber(val) {
+  return typeof val === 'number' && Number.isFinite(val);
+}
+
+function formatIst(value) {
+  if (!value) return '—';
+  try {
+    const dt = new Date(value);
+    if (Number.isNaN(dt.getTime())) return String(value);
+    return dt.toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    });
+  } catch {
+    return String(value);
+  }
+}
+
+function formatTimeOnlyIst(value) {
+  if (!value) return '—';
+  try {
+    const dt = new Date(value);
+    if (Number.isNaN(dt.getTime())) return String(value);
+    return dt.toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }) + ' IST';
+  } catch {
+    return String(value);
+  }
+}
+
+function statusThemeFor(rawStatus) {
+  const st = String(rawStatus || '').toUpperCase();
+  if (
+    st === 'COMPLETED' ||
+    st === 'DAILY_PREPARED' ||
+    st === 'SKIPPED_ALREADY_COLLECTED' ||
+    st === 'SUCCESS_WITH_RECORDS' ||
+    st === 'SUCCESS_NO_RECORDS'
+  ) {
+    return 'green';
+  }
+  if (st === 'RUNNING' || st === 'RECOVERY_WAIT' || st === 'QUEUED' || st === 'PREPARATION_STAGED') {
+    return 'blue';
+  }
+  if (st === 'PARTIAL' || st === 'COMPLETED_WITH_WARNINGS' || st === 'CATCHUP_PENDING') {
+    return 'amber';
+  }
+  if (
+    st === 'FAILED' ||
+    st === 'BLOCKED' ||
+    st === 'BACKUP_FAILED' ||
+    st === 'OFFLINE' ||
+    st === 'CONNECTION_TIMEOUT' ||
+    st === 'SDK_ERROR' ||
+    st === 'CLEANUP_FAILED' ||
+    st === 'CANCELLED'
+  ) {
+    return 'red';
+  }
+  return 'neutral';
+}
+
+function StatusPill({ status }) {
+  const theme = STATUS_BADGE_THEMES[statusThemeFor(status)] || STATUS_BADGE_THEMES.neutral;
+  return (
+    <span
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '0.35rem',
+        padding: '0.18rem 0.48rem',
+        borderRadius: '2px',
+        background: theme.bg,
+        border: `1px solid ${theme.border}`,
+        color: theme.color,
+        fontSize: '0.64rem',
+        fontFamily: 'monospace',
+        fontWeight: 800,
+        letterSpacing: '0.04em',
+        textTransform: 'uppercase',
+        whiteSpace: 'nowrap',
+      }}
+    >
+      <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: theme.dot }} />
+      {String(status || 'IDLE').replace(/_/g, ' ')}
+    </span>
+  );
+}
+
+const CLICKABLE_CARD_STYLE = {
+  background: '#0a0a0a',
+  border: '1px solid #222',
+  borderRadius: '2px',
+  padding: '0.9rem 1rem',
+  textAlign: 'left',
+  display: 'flex',
+  flexDirection: 'column',
+  justifyContent: 'space-between',
+  minWidth: 0,
+};
+
+function HostelAutomationStatusPanel({ telemetry, config }) {
+  const [activeView, setActiveView] = useState('daily');
+  const [selectedCycleId, setSelectedCycleId] = useState(null);
+  const [deviceFilter, setDeviceFilter] = useState('all');
+  const [historySearch, setHistorySearch] = useState('');
+  const [neverFetchedSearch, setNeverFetchedSearch] = useState('');
+  const [expandedKeys, setExpandedKeys] = useState({});
+
+  const safeStatus = telemetry || {};
+  const counts = safeStatus.device_counts || {};
+  const executionHistory = useMemo(
+    () => (Array.isArray(safeStatus.execution_history) ? safeStatus.execution_history : []),
+    [safeStatus.execution_history]
+  );
+  const executionSlots = useMemo(
+    () => (Array.isArray(safeStatus.execution_slots) ? safeStatus.execution_slots : []),
+    [safeStatus.execution_slots]
+  );
+  const neverFetchedList = useMemo(
+    () =>
+      Array.isArray(safeStatus.never_fetched_today_details)
+        ? safeStatus.never_fetched_today_details
+        : [],
+    [safeStatus.never_fetched_today_details]
+  );
+
+  const dailyKnown = isFiniteNumber(counts.effective_target_devices)
+    ? counts.effective_target_devices
+    : isFiniteNumber(safeStatus.daily_known_count)
+    ? safeStatus.daily_known_count
+    : 0;
+  const dailyCovered = isFiniteNumber(safeStatus.daily_covered_count)
+    ? safeStatus.daily_covered_count
+    : 0;
+  const dailyUncovered = isFiniteNumber(safeStatus.daily_uncovered_count)
+    ? safeStatus.daily_uncovered_count
+    : Math.max(0, dailyKnown - dailyCovered);
+  const coveragePct =
+    dailyKnown > 0 ? Math.round((dailyCovered / dailyKnown) * 1000) / 10 : 0;
+
+  const configuredSlots = Array.isArray(config?.retrieval_times)
+    ? [...config.retrieval_times].sort()
+    : [];
+  const completedSlotsCount = executionSlots.filter(
+    (s) => s.status === 'COMPLETED' || s.status === 'PARTIAL'
+  ).length;
+
+  useEffect(() => {
+    if (executionHistory.length === 0) {
+      setSelectedCycleId(null);
+      return;
+    }
+    if (!executionHistory.some((c) => c.cycle_id === selectedCycleId)) {
+      setSelectedCycleId(executionHistory[0].cycle_id);
+    }
+  }, [executionHistory, selectedCycleId]);
+
+  const selectedExecution = useMemo(
+    () =>
+      executionHistory.find((c) => c.cycle_id === selectedCycleId) ||
+      executionHistory[0] ||
+      null,
+    [executionHistory, selectedCycleId]
+  );
+
+  const latestExecution = executionHistory[0] || null;
+  const dailyPrep = safeStatus.daily_preparation || {};
+
+  const nextRunLabel = useMemo(() => {
+    if (safeStatus.catchup_due_at) return formatTimeOnlyIst(safeStatus.catchup_due_at);
+    if (config && config.requested_enabled === false) return 'Disabled';
+    if (safeStatus.next_scheduled_run) return formatTimeOnlyIst(safeStatus.next_scheduled_run);
+    return configuredSlots.length > 0 ? `${configuredSlots[0]} IST` : 'Not Scheduled';
+  }, [safeStatus.catchup_due_at, safeStatus.next_scheduled_run, config, configuredSlots]);
+
+  const openCycleInHistory = (cycleId, filter = 'all') => {
+    if (cycleId) setSelectedCycleId(cycleId);
+    setDeviceFilter(filter);
+    setActiveView('history');
+  };
+
+  const toggleExpanded = (key) => {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const selectedDevicesRows = useMemo(() => {
+    if (!selectedExecution) return [];
+    const raw = Array.isArray(selectedExecution.device_outcomes)
+      ? selectedExecution.device_outcomes
+      : [];
+    const q = historySearch.trim().toLowerCase();
+    return raw.filter((row) => {
+      const oc = String(row.outcome || '').toUpperCase();
+      if (deviceFilter === 'success' && !oc.startsWith('SUCCESS')) return false;
+      if (deviceFilter === 'attention' && oc.startsWith('SUCCESS')) return false;
+      if (
+        deviceFilter === 'failed' &&
+        oc !== 'SDK_ERROR' &&
+        oc !== 'CLEANUP_FAILED' &&
+        oc !== 'OFFLINE' &&
+        oc !== 'CONNECTION_TIMEOUT'
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        String(row.device_name || '').toLowerCase().includes(q) ||
+        String(row.error_classification || '').toLowerCase().includes(q)
+      );
+    });
+  }, [selectedExecution, deviceFilter, historySearch]);
+
+  const filteredNeverFetched = useMemo(() => {
+    const q = neverFetchedSearch.trim().toLowerCase();
+    if (!q) return neverFetchedList;
+    return neverFetchedList.filter((item) => {
+      const hay = [
+        item.device_name,
+        item.hostel_group,
+        item.ip_address,
+        item.failure_classification,
+        ...(item.sheets || []),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [neverFetchedList, neverFetchedSearch]);
+
+  const maxRetryBudget = safeStatus.max_retry_attempts ?? config?.max_retry_attempts ?? 5;
+  const retriesUsed = safeStatus.retry_count ?? 0;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+      {/* Daily Excel Preparation & Monthly Archiving Strip */}
+      <div
+        style={{
+          background: '#0a0a0a',
+          border: dailyPrep.stage === 'BACKUP_FAILED' ? '1px solid #7f1d1d' : '1px solid #222',
+          borderRadius: '2px',
+          padding: '1rem 1.15rem',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '0.75rem',
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '0.5rem',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Archive size={15} color="#fff" />
+            <span
+              style={{
+                fontSize: '0.75rem',
+                fontWeight: 900,
+                letterSpacing: '0.09em',
+                color: '#fff',
+                textTransform: 'uppercase',
+              }}
+            >
+              DAILY EXCEL PREPARATION &amp; BACKUP ({dailyPrep.attendance_date || safeStatus.current_work_date || 'TODAY'})
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <StatusPill status={dailyPrep.stage || 'PREPARATION_PENDING'} />
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.3rem',
+                fontSize: '0.66rem',
+                fontFamily: 'monospace',
+                fontWeight: 800,
+                padding: '0.18rem 0.5rem',
+                borderRadius: '2px',
+                background: dailyPrep.backup_verified ? 'rgba(74,222,128,0.1)' : '#161616',
+                border: dailyPrep.backup_verified ? '1px solid rgba(34,197,94,0.4)' : '1px solid #2a2a2a',
+                color: dailyPrep.backup_verified ? '#4ade80' : '#9ca3af',
+              }}
+            >
+              <ShieldCheck size={12} />
+              {dailyPrep.backup_verified ? 'BACKUP VERIFIED' : 'BACKUP PENDING'}
+            </span>
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))',
+            gap: '0.75rem',
+          }}
+        >
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              PREPARATION SCHEDULE ({dailyPrep.lead_minutes ?? 10}M BEFORE FIRST RUN)
+            </div>
+            <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#e5e7eb', marginTop: '0.2rem' }}>
+              {dailyPrep.scheduled_for ? formatIst(dailyPrep.scheduled_for) : formatIst(dailyPrep.next_preparation_at)}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              PRE-CLEARANCE ARCHIVE / SNAPSHOT
+            </div>
+            <div
+              style={{
+                fontSize: '0.72rem',
+                fontFamily: 'monospace',
+                color: '#d1d5db',
+                marginTop: '0.2rem',
+                wordBreak: 'break-all',
+              }}
+            >
+              {dailyPrep.pre_clearance_archive_path ||
+                dailyPrep.pre_clearance_backup_path ||
+                dailyPrep.latest_monthly_archive_path ||
+                'No backup archived yet'}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              CLEARANCE SUMMARY
+            </div>
+            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#d1d5db', marginTop: '0.2rem' }}>
+              {dailyPrep.executed_at
+                ? `${dailyPrep.cleared_rows_count ?? 0} row(s) cleared · Prev P:${dailyPrep.previous_present_count ?? 0}/A:${dailyPrep.previous_not_present_count ?? 0}`
+                : 'Awaiting preparation execution'}
+            </div>
+          </div>
+        </div>
+        {dailyPrep.error_summary && (
+          <div style={{ fontSize: '0.74rem', color: '#fca5a5', fontFamily: 'monospace' }}>
+            Preparation Error: {dailyPrep.error_summary}
+          </div>
+        )}
+      </div>
+
+      {/* Three Academic-style Segmented Views */}
+      <div
+        role="tablist"
+        aria-label="Hostel Automation Status Views"
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          gap: '0.5rem',
+          borderBottom: '1px solid #242424',
+          paddingBottom: '0.85rem',
+        }}
+      >
+        {[
+          {
+            id: 'daily',
+            label: 'Daily Overview',
+            icon: Calendar,
+            badge: `${dailyCovered}/${dailyKnown}`,
+            badgeColor: dailyUncovered === 0 && dailyKnown > 0 ? '#4ade80' : '#9ca3af',
+          },
+          {
+            id: 'history',
+            label: 'Execution History',
+            icon: History,
+            badge: String(executionHistory.length),
+            badgeColor: '#60a5fa',
+          },
+          {
+            id: 'never_fetched',
+            label: 'Never Fetched Today',
+            icon: ShieldAlert,
+            badge: String(dailyUncovered),
+            badgeColor: dailyUncovered > 0 ? '#f87171' : '#4ade80',
+          },
+        ].map((tab) => {
+          const isActive = activeView === tab.id;
+          const IconComp = tab.icon;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => setActiveView(tab.id)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.5rem',
+                padding: '0.55rem 0.95rem',
+                background: isActive ? '#fff' : '#0a0a0a',
+                color: isActive ? '#000' : '#b3b3b3',
+                border: isActive ? '1px solid #fff' : '1px solid #2a2a2a',
+                borderRadius: '2px',
+                fontSize: '0.73rem',
+                fontWeight: 800,
+                letterSpacing: '0.06em',
+                textTransform: 'uppercase',
+                cursor: 'pointer',
+              }}
+            >
+              <IconComp size={14} />
+              <span>{tab.label}</span>
+              <span
+                style={{
+                  fontFamily: 'monospace',
+                  fontSize: '0.68rem',
+                  fontWeight: 900,
+                  padding: '0.1rem 0.42rem',
+                  borderRadius: '2px',
+                  background: isActive ? '#141414' : '#181818',
+                  color: tab.badgeColor,
+                  border: `1px solid ${isActive ? '#333' : '#2a2a2a'}`,
+                }}
+              >
+                {tab.badge}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* ================================================================= */}
+      {/* TAB 1: DAILY OVERVIEW                                             */}
+      {/* ================================================================= */}
+      {activeView === 'daily' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }}>
+          <div>
+            <h3
+              style={{
+                fontSize: '0.78rem',
+                fontWeight: 900,
+                color: '#fff',
+                margin: 0,
+                textTransform: 'uppercase',
+                letterSpacing: '0.08em',
+              }}
+            >
+              CUMULATIVE DAILY COVERAGE ({safeStatus.current_work_date || 'TODAY'})
+            </h3>
+            <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.72rem', color: '#888' }}>
+              Unified eligibility across registered ({counts.registered_devices ?? safeStatus.registered_devices_count ?? 0}), enabled ({counts.enabled_devices ?? 0}), and active-sheet authorized targets ({dailyKnown}).
+            </p>
+          </div>
+
+          {/* 4x2 Academic Daily Coverage Summary Cards */}
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))',
+              gap: '0.85rem',
+            }}
+          >
+            <div style={CLICKABLE_CARD_STYLE}>
+              <div style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
+                ELIGIBLE TARGETS
+              </div>
+              <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#fff', margin: '0.25rem 0', fontFamily: 'monospace' }}>
+                {dailyKnown}
+              </div>
+              <div style={{ fontSize: '0.64rem', color: '#888', fontWeight: 700 }}>
+                {counts.registered_devices ?? safeStatus.registered_devices_count ?? 0} REGISTERED · {counts.ineligible_devices ?? 0} INELIGIBLE
+              </div>
+            </div>
+
+            <div style={CLICKABLE_CARD_STYLE}>
+              <div style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
+                COVERED TODAY
+              </div>
+              <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#4ade80', margin: '0.25rem 0', fontFamily: 'monospace' }}>
+                {dailyCovered}
+              </div>
+              <div style={{ fontSize: '0.64rem', color: '#4ade80', fontWeight: 700 }}>
+                FETCHED AT LEAST ONCE TODAY
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setActiveView('never_fetched')}
+              style={{
+                ...CLICKABLE_CARD_STYLE,
+                cursor: 'pointer',
+                border: dailyUncovered > 0 ? '1px solid #5c1d1d' : '1px solid #1f3325',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                <span style={{ fontSize: '0.64rem', color: '#999', fontWeight: 800, letterSpacing: '0.06em' }}>
+                  NEVER FETCHED TODAY
+                </span>
+                <ArrowRight size={13} color={dailyUncovered > 0 ? '#f87171' : '#4ade80'} />
+              </div>
+              <div
+                style={{
+                  fontSize: '1.5rem',
+                  fontWeight: 900,
+                  color: dailyUncovered > 0 ? '#f87171' : '#4ade80',
+                  margin: '0.25rem 0',
+                  fontFamily: 'monospace',
+                }}
+              >
+                {dailyUncovered}
+              </div>
+              <div
+                style={{
+                  fontSize: '0.64rem',
+                  color: dailyUncovered > 0 ? '#f87171' : '#4ade80',
+                  fontWeight: 700,
+                }}
+              >
+                {dailyUncovered > 0 ? 'CLICK TO INSPECT DEVICES' : 'ALL ELIGIBLE TARGETS COVERED'}
+              </div>
+            </button>
+
+            <div style={CLICKABLE_CARD_STYLE}>
+              <div style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
+                DAILY COVERAGE %
+              </div>
+              <div
+                style={{
+                  fontSize: '1.5rem',
+                  fontWeight: 900,
+                  color: coveragePct === 100 && dailyKnown > 0 ? '#4ade80' : '#fbbf24',
+                  margin: '0.25rem 0',
+                  fontFamily: 'monospace',
+                }}
+              >
+                {coveragePct}%
+              </div>
+              <div style={{ width: '100%', height: '4px', background: '#1e1e1e', borderRadius: '2px', overflow: 'hidden' }}>
+                <div
+                  style={{
+                    width: `${Math.min(100, Math.max(0, coveragePct))}%`,
+                    height: '100%',
+                    background: coveragePct === 100 && dailyKnown > 0 ? '#4ade80' : '#fbbf24',
+                  }}
+                />
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setActiveView('history')}
+              style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                <span style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
+                  SCHEDULED EXECUTIONS
+                </span>
+                <ArrowRight size={13} color="#60a5fa" />
+              </div>
+              <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#fff', margin: '0.25rem 0', fontFamily: 'monospace' }}>
+                {configuredSlots.length}
+              </div>
+              <div style={{ fontSize: '0.64rem', color: '#888', fontWeight: 700 }}>
+                {configuredSlots.length > 0 ? configuredSlots.join(', ') : 'NO SLOTS CONFIGURED'}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveView('history')}
+              style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
+                <span style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
+                  COMPLETED EXECUTIONS
+                </span>
+                <ArrowRight size={13} color="#4ade80" />
+              </div>
+              <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#4ade80', margin: '0.25rem 0', fontFamily: 'monospace' }}>
+                {completedSlotsCount}
+              </div>
+              <div style={{ fontSize: '0.64rem', color: '#888', fontWeight: 700 }}>
+                SLOTS EXECUTED TODAY
+              </div>
+            </button>
+
+            <div style={CLICKABLE_CARD_STYLE}>
+              <div style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
+                NEXT SCHEDULED EXECUTION
+              </div>
+              <div style={{ fontSize: '1.25rem', fontWeight: 900, color: '#60a5fa', margin: '0.25rem 0', fontFamily: 'monospace' }}>
+                {nextRunLabel}
+              </div>
+              <div style={{ fontSize: '0.64rem', color: '#888', fontWeight: 700 }}>
+                {safeStatus.catchup_due_at ? 'CATCH-UP QUEUED' : 'IST SCHEDULE CLOCK'}
+              </div>
+            </div>
+
+            <div style={CLICKABLE_CARD_STYLE}>
+              <div style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
+                DAILY RETRY BUDGET
+              </div>
+              <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#60a5fa', margin: '0.25rem 0', fontFamily: 'monospace' }}>
+                {retriesUsed} / {maxRetryBudget}
+              </div>
+              <div style={{ fontSize: '0.64rem', color: '#888', fontWeight: 700 }}>
+                {safeStatus.pending_recovery_count ? `${safeStatus.pending_recovery_count} IN RECOVERY QUEUE` : 'PERSISTENT RECOVERY READY'}
+              </div>
+            </div>
+          </div>
+
+          {/* Latest Execution Snapshot */}
+          {latestExecution && (
+            <div style={{ borderTop: '1px solid #222', paddingTop: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <div>
+                  <h4 style={{ fontSize: '0.76rem', fontWeight: 900, color: '#fff', margin: 0, textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+                    LATEST EXECUTION SNAPSHOT ({latestExecution.slot_time_hhmm ? `${latestExecution.slot_time_hhmm} HRS` : latestExecution.cycle_id} · {latestExecution.trigger_source})
+                  </h4>
+                  <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.7rem', color: '#888' }}>
+                    Click any metric below to inspect device-wise outcomes in Execution History.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'all')}
+                  style={{
+                    padding: '0.38rem 0.72rem',
+                    background: '#1a1a1a',
+                    border: '1px solid #333',
+                    color: '#ddd',
+                    borderRadius: '2px',
+                    fontSize: '0.66rem',
+                    fontWeight: 800,
+                    letterSpacing: '0.05em',
+                    textTransform: 'uppercase',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                  }}
+                >
+                  Open Details <ArrowRight size={12} />
+                </button>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '0.8rem' }}>
+                <button
+                  type="button"
+                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'success')}
+                  style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
+                >
+                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>FETCHED / TARGETS</div>
+                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#4ade80', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                    {latestExecution.fetched_count ?? 0} / {latestExecution.selected_count ?? dailyKnown}
+                  </div>
+                  <div style={{ fontSize: '0.62rem', color: '#4ade80', fontWeight: 700 }}>CLICK FOR SUCCEEDED DEVICES</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'attention')}
+                  style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
+                >
+                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>PENDING RETRIES</div>
+                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: (latestExecution.pending_count ?? 0) > 0 ? '#fbbf24' : '#888', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                    {latestExecution.pending_count ?? 0}
+                  </div>
+                  <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>AWAITING RECOVERY</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'all')}
+                  style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
+                >
+                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>NO LOG DEVICES</div>
+                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#d1d5db', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                    {latestExecution.no_log_count ?? 0}
+                  </div>
+                  <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>REACHABLE WITH 0 PUNCHES</div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openCycleInHistory(latestExecution.cycle_id, 'failed')}
+                  style={{ ...CLICKABLE_CARD_STYLE, cursor: 'pointer' }}
+                >
+                  <div style={{ fontSize: '0.62rem', color: '#777', fontWeight: 800 }}>PERMANENT FAILURES</div>
+                  <div style={{ fontSize: '1.35rem', fontWeight: 900, color: (latestExecution.permanent_failure_count ?? 0) > 0 ? '#f87171' : '#888', fontFamily: 'monospace', margin: '0.25rem 0' }}>
+                    {latestExecution.permanent_failure_count ?? 0}
+                  </div>
+                  <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>NON-RETRYABLE ERRORS</div>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Today's Execution Slots Strip */}
+          {executionSlots.length > 0 && (
+            <div style={{ borderTop: '1px solid #222', paddingTop: '1.1rem', display: 'flex', flexDirection: 'column', gap: '0.65rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <span style={{ fontSize: '0.72rem', fontWeight: 900, color: '#fff', textTransform: 'uppercase', letterSpacing: '0.07em' }}>
+                  TODAY&apos;S EXECUTION SLOTS ({executionSlots.length})
+                </span>
+                <span style={{ fontSize: '0.68rem', color: '#888' }}>
+                  Select any slot to inspect execution history
+                </span>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                {executionSlots.map((slot) => {
+                  const theme = STATUS_BADGE_THEMES[statusThemeFor(slot.status)] || STATUS_BADGE_THEMES.neutral;
+                  return (
+                    <button
+                      key={`${slot.attendance_date}-${slot.slot_time}`}
+                      type="button"
+                      onClick={() => openCycleInHistory(slot.cycle_id, 'all')}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '0.45rem',
+                        padding: '0.42rem 0.72rem',
+                        background: '#0a0a0a',
+                        border: `1px solid ${theme.border}`,
+                        borderRadius: '2px',
+                        cursor: slot.cycle_id ? 'pointer' : 'default',
+                        color: '#e5e5e5',
+                        fontSize: '0.7rem',
+                        fontFamily: 'monospace',
+                        fontWeight: 700,
+                      }}
+                    >
+                      <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: theme.dot }} />
+                      <span style={{ color: '#fff', fontWeight: 900 }}>{slot.slot_time} HRS</span>
+                      <span style={{ color: theme.color, fontSize: '0.64rem' }}>
+                        {slot.status}{slot.consolidated ? ' (CONSOLIDATED)' : ''}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 2: EXECUTION HISTORY                                          */}
+      {/* ================================================================= */}
+      {activeView === 'history' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1.35rem' }}>
+          <div>
+            <h3 style={{ fontSize: '0.78rem', fontWeight: 900, color: '#fff', margin: 0, textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+              INDIVIDUAL AUTOMATION EXECUTIONS ({executionHistory.length})
+            </h3>
+            <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.72rem', color: '#888' }}>
+              Each scheduled, catch-up, or manual execution cycle is tracked with persistent workflow stage and per-device outcomes.
+            </p>
+          </div>
+
+          {executionHistory.length === 0 ? (
+            <div style={{ padding: '1.35rem', background: '#0a0a0a', border: '1px solid #222', borderRadius: '2px', display: 'flex', alignItems: 'center', gap: '0.75rem', color: '#888' }}>
+              <Info size={16} />
+              <span style={{ fontSize: '0.78rem' }}>No scheduled or manual automation executions recorded yet.</span>
+            </div>
+          ) : (
+            <div style={{ background: '#0a0a0a', border: '1px solid #222', borderRadius: '2px', overflowX: 'auto', maxHeight: '280px', overflowY: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.72rem' }}>
+                <thead>
+                  <tr style={{ background: '#111', borderBottom: '1px solid #282828', color: '#777', fontSize: '0.6rem', textTransform: 'uppercase', letterSpacing: '0.05em', position: 'sticky', top: 0 }}>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Date / Slot</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Trigger</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Workflow Stage</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Started</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Completed</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Status</th>
+                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Fetched / Pending</th>
+                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Retries</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {executionHistory.map((exec) => {
+                    const isSelected = selectedExecution && exec.cycle_id === selectedExecution.cycle_id;
+                    return (
+                      <tr
+                        key={exec.cycle_id}
+                        onClick={() => {
+                          setSelectedCycleId(exec.cycle_id);
+                          setDeviceFilter('all');
+                        }}
+                        style={{
+                          borderBottom: '1px solid #1b1b1b',
+                          background: isSelected ? '#161b22' : 'transparent',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', fontWeight: 900, color: '#fff', whiteSpace: 'nowrap' }}>
+                          {exec.target_date} {exec.slot_time_hhmm ? `@ ${exec.slot_time_hhmm}` : ''}
+                        </td>
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', color: '#bbb' }}>
+                          {exec.trigger_source}
+                        </td>
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', color: '#9ca3af', fontSize: '0.66rem' }}>
+                          {exec.workflow_stage || '-'}
+                        </td>
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', color: '#aaa', fontSize: '0.68rem' }}>
+                          {formatIst(exec.started_at)}
+                        </td>
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', color: '#aaa', fontSize: '0.68rem' }}>
+                          {formatIst(exec.completed_at)}
+                        </td>
+                        <td style={{ padding: '0.62rem 0.55rem' }}>
+                          <StatusPill status={exec.status} />
+                        </td>
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', color: '#e5e7eb' }}>
+                          {exec.fetched_count ?? 0} / {exec.pending_count ?? 0}
+                        </td>
+                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', color: '#9ca3af' }}>
+                          {exec.retries_used ?? 0}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {selectedExecution && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.6rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <Activity size={15} color="#60a5fa" />
+                  <h4 style={{ fontSize: '0.76rem', fontWeight: 900, color: '#fff', margin: 0, textTransform: 'uppercase', letterSpacing: '0.07em' }}>
+                    DEVICE-WISE OUTCOMES ({selectedDevicesRows.length}) — {selectedExecution.cycle_id}
+                  </h4>
+                </div>
+                <div style={{ position: 'relative', minWidth: '210px', maxWidth: '260px' }}>
+                  <Search size={13} color="#666" style={{ position: 'absolute', left: '0.65rem', top: '50%', transform: 'translateY(-50%)' }} />
+                  <input
+                    type="text"
+                    placeholder="Filter device or error..."
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    style={{
+                      width: '100%',
+                      padding: '0.4rem 0.65rem 0.4rem 1.9rem',
+                      background: '#0a0a0a',
+                      border: '1px solid #2a2a2a',
+                      borderRadius: '2px',
+                      color: '#fff',
+                      fontSize: '0.74rem',
+                      boxSizing: 'border-box',
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.45rem' }}>
+                {[
+                  { id: 'all', label: 'All' },
+                  { id: 'success', label: 'Succeeded' },
+                  { id: 'attention', label: 'Needs Attention' },
+                  { id: 'failed', label: 'Offline / Error' },
+                ].map((f) => {
+                  const active = deviceFilter === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setDeviceFilter(f.id)}
+                      style={{
+                        padding: '0.3rem 0.7rem',
+                        fontSize: '0.66rem',
+                        fontWeight: 800,
+                        letterSpacing: '0.05em',
+                        textTransform: 'uppercase',
+                        borderRadius: '2px',
+                        cursor: 'pointer',
+                        background: active ? '#fff' : '#0a0a0a',
+                        color: active ? '#000' : '#aaa',
+                        border: active ? '1px solid #fff' : '1px solid #2a2a2a',
+                      }}
+                    >
+                      {f.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div style={{ background: '#0a0a0a', border: '1px solid #222', borderRadius: '2px', overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.74rem' }}>
+                  <thead>
+                    <tr style={{ background: '#111', borderBottom: '1px solid #282828', color: '#777', fontSize: '0.62rem', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
+                      <th style={{ padding: '0.68rem', width: '48px' }}>S.No.</th>
+                      <th style={{ padding: '0.68rem' }}>Device</th>
+                      <th style={{ padding: '0.68rem' }}>Matched / Raw Punches</th>
+                      <th style={{ padding: '0.68rem' }}>Outcome</th>
+                      <th style={{ padding: '0.68rem' }}>Notes / Error</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {selectedDevicesRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} style={{ padding: '1.5rem', textAlign: 'center', color: '#666' }}>
+                          No device results recorded or matching current filter for this cycle.
+                        </td>
+                      </tr>
+                    ) : (
+                      selectedDevicesRows.map((row, idx) => (
+                        <tr key={`${row.device_id}-${idx}`} style={{ borderBottom: '1px solid #1b1b1b' }}>
+                          <td style={{ padding: '0.65rem', color: '#666', fontFamily: 'monospace' }}>{idx + 1}</td>
+                          <td style={{ padding: '0.65rem', color: '#fff', fontWeight: 800, fontFamily: 'monospace' }}>{row.device_name}</td>
+                          <td style={{ padding: '0.65rem', color: '#d1d5db', fontFamily: 'monospace' }}>
+                            {row.matched_records ?? 0} / {row.raw_records ?? 0}
+                          </td>
+                          <td style={{ padding: '0.65rem' }}>
+                            <StatusPill status={row.outcome} />
+                          </td>
+                          <td style={{ padding: '0.65rem', color: '#aaa', fontSize: '0.7rem' }}>
+                            {row.error_message || row.error_classification || 'OK'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* TAB 3: NEVER FETCHED TODAY                                        */}
+      {/* ================================================================= */}
+      {activeView === 'never_fetched' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div>
+              <h3 style={{ fontSize: '0.78rem', fontWeight: 900, color: '#fff', margin: 0, textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+                ELIGIBLE DEVICES NEVER FETCHED TODAY ({neverFetchedList.length})
+              </h3>
+              <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.72rem', color: '#888' }}>
+                Shows selected eligible devices without a verified fetch on {safeStatus.current_work_date || 'today'}.
+              </p>
+            </div>
+            {neverFetchedList.length > 0 && (
+              <div style={{ position: 'relative', minWidth: '210px', maxWidth: '270px' }}>
+                <Search size={13} color="#666" style={{ position: 'absolute', left: '0.65rem', top: '50%', transform: 'translateY(-50%)' }} />
+                <input
+                  type="text"
+                  placeholder="Search uncovered device..."
+                  value={neverFetchedSearch}
+                  onChange={(e) => setNeverFetchedSearch(e.target.value)}
+                  style={{
+                    width: '100%',
+                    padding: '0.42rem 0.65rem 0.42rem 1.9rem',
+                    background: '#0a0a0a',
+                    border: '1px solid #2a2a2a',
+                    borderRadius: '2px',
+                    color: '#fff',
+                    fontSize: '0.74rem',
+                    boxSizing: 'border-box',
+                  }}
+                />
+              </div>
+            )}
+          </div>
+
+          {filteredNeverFetched.length === 0 ? (
+            <div style={{ padding: '1.5rem', background: '#0a0a0a', border: '1px solid #1f3325', borderRadius: '2px', display: 'flex', alignItems: 'center', gap: '0.75rem', color: '#4ade80' }}>
+              <CheckCircle2 size={18} color="#4ade80" />
+              <span style={{ fontSize: '0.82rem', fontWeight: 700 }}>
+                {neverFetchedList.length === 0
+                  ? 'All eligible target devices have been successfully covered today.'
+                  : 'No uncovered devices match your search filter.'}
+              </span>
+            </div>
+          ) : (
+            <div style={{ background: '#0a0a0a', border: '1px solid #222', borderRadius: '2px', overflowX: 'auto' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.72rem' }}>
+                <thead>
+                  <tr style={{ background: '#111', borderBottom: '1px solid #282828', color: '#777', fontSize: '0.6rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                    <th style={{ padding: '0.65rem 0.55rem', width: '40px' }}>S.No.</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Device</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Group / Endpoint</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Last Attempt</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Attempts</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Reason</th>
+                    <th style={{ padding: '0.65rem 0.55rem' }}>Status</th>
+                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'right' }}>Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredNeverFetched.map((item, idx) => {
+                    const key = `nf-${item.device_id}`;
+                    const open = Boolean(expandedKeys[key]);
+                    return (
+                      <React.Fragment key={item.device_id}>
+                        <tr style={{ borderBottom: open ? 'none' : '1px solid #1b1b1b' }}>
+                          <td style={{ padding: '0.65rem 0.55rem', fontFamily: 'monospace', color: '#666' }}>{idx + 1}</td>
+                          <td style={{ padding: '0.65rem 0.55rem', fontFamily: 'monospace', fontWeight: 800, color: '#fff' }}>
+                            {item.device_name}
+                          </td>
+                          <td style={{ padding: '0.65rem 0.55rem', fontFamily: 'monospace', color: '#bbb' }}>
+                            {item.hostel_group || '-'} · {item.ip_address}:{item.port}
+                          </td>
+                          <td style={{ padding: '0.65rem 0.55rem', fontFamily: 'monospace', color: '#aaa' }}>
+                            {formatIst(item.last_attempt_at)}
+                          </td>
+                          <td style={{ padding: '0.65rem 0.55rem', fontFamily: 'monospace', color: '#fbbf24' }}>
+                            {item.attempt_count ?? 0}
+                          </td>
+                          <td style={{ padding: '0.65rem 0.55rem', color: '#d4d4d4' }}>
+                            {item.last_error || item.failure_classification}
+                          </td>
+                          <td style={{ padding: '0.65rem 0.55rem' }}>
+                            <StatusPill status={item.failure_classification || 'PENDING'} />
+                          </td>
+                          <td style={{ padding: '0.65rem 0.55rem', textAlign: 'right' }}>
+                            <button
+                              type="button"
+                              onClick={() => toggleExpanded(key)}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '0.25rem',
+                                padding: '0.25rem 0.5rem',
+                                background: '#151515',
+                                border: '1px solid #303030',
+                                borderRadius: '2px',
+                                color: '#ccc',
+                                fontSize: '0.65rem',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {open ? 'Hide' : 'Details'}
+                              {open ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                            </button>
+                          </td>
+                        </tr>
+                        {open && (
+                          <tr style={{ borderBottom: '1px solid #1b1b1b', background: '#111' }}>
+                            <td colSpan={8} style={{ padding: '0.65rem 0.9rem', fontSize: '0.68rem', fontFamily: 'monospace', color: '#9ca3af' }}>
+                              Floor: {item.floor || 'N/A'} · Worksheets: {(item.sheets || []).join(', ') || 'None'}
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Runtime Metadata Footer Strip */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+          gap: '0.75rem',
+          background: '#0a0a0a',
+          border: '1px solid #222',
+          borderRadius: '2px',
+          padding: '1rem 1.15rem',
+        }}
+      >
+        {[
+          { label: 'EXECUTION STATUS', value: safeStatus.execution_status || 'IDLE' },
+          { label: 'WORKFLOW STAGE', value: safeStatus.workflow_stage || safeStatus.stage || 'IDLE' },
+          { label: 'SCHEDULER STATE', value: safeStatus.scheduler_status || 'UNKNOWN' },
+          { label: 'CURRENT WORK DATE', value: safeStatus.current_work_date || '—' },
+          { label: 'LAST FETCH COMPLETED', value: formatIst(safeStatus.last_fetch_completed_at) },
+          { label: 'LAST COMBINE SHEETS', value: formatIst(safeStatus.last_combine_completed_at) },
+          { label: 'NEXT DAILY PREPARATION', value: formatIst(dailyPrep.next_preparation_at || dailyPrep.scheduled_for) },
+          { label: 'TELEMETRY UPDATED', value: formatIst(safeStatus.telemetry_generated_at) },
+        ].map((meta) => (
+          <div key={meta.label}>
+            <div style={{ fontSize: '0.6rem', fontWeight: 800, letterSpacing: '0.09em', color: '#777' }}>
+              {meta.label}
+            </div>
+            <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#e5e7eb', marginTop: '0.2rem' }}>
+              {meta.value}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default React.memo(HostelAutomationStatusPanel);

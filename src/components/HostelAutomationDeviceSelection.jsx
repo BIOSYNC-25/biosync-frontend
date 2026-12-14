@@ -13,7 +13,7 @@ function buildGroupStats(hostelGroups, devices, includedSet) {
     const groupDevices = devices.filter(
       (d) => (d.hostel_group || '').toUpperCase() === group.toUpperCase()
     );
-    const eligible = groupDevices.filter((d) => d.is_enabled);
+    const eligible = groupDevices.filter((d) => Boolean(d.eligible_for_automation));
     const selected = eligible.filter((d) => includedSet.has(d.device_id));
     return {
       group,
@@ -55,7 +55,7 @@ export default function HostelAutomationDeviceSelection({
 
     const excluded = new Set(scopeMeta.excluded_device_ids || []);
     const eligibleIds = devices
-      .filter((d) => d.is_enabled)
+      .filter((d) => Boolean(d.eligible_for_automation))
       .map((d) => d.device_id);
 
     if (mode === 'all') {
@@ -84,7 +84,7 @@ export default function HostelAutomationDeviceSelection({
   const serverBaselineSet = useMemo(() => {
     if (!scopeMeta) return new Set();
     const excluded = new Set(scopeMeta.excluded_device_ids || []);
-    const eligible = devices.filter((d) => d.is_enabled).map((d) => d.device_id);
+    const eligible = devices.filter((d) => Boolean(d.eligible_for_automation)).map((d) => d.device_id);
     if ((scopeMeta.policy_mode || 'all') === 'all') {
       return new Set(eligible.filter((id) => !excluded.has(id)));
     }
@@ -104,12 +104,14 @@ export default function HostelAutomationDeviceSelection({
 
   const stats = useMemo(() => {
     const registered = devices.length;
-    const eligible = devices.filter((d) => d.is_enabled).length;
-    const selected = devices.filter((d) => d.is_enabled && includedSet.has(d.device_id)).length;
+    const enabled = devices.filter((d) => d.is_enabled).length;
+    const eligible = devices.filter((d) => Boolean(d.eligible_for_automation)).length;
+    const ineligible = Math.max(0, registered - eligible);
+    const selected = devices.filter((d) => Boolean(d.eligible_for_automation) && includedSet.has(d.device_id)).length;
     const excluded = Math.max(0, eligible - selected);
     const awaitingRecovery = telemetry?.latest_schedule_pending_count ?? 0;
     const fetchedToday = telemetry?.daily_covered_count ?? 0;
-    return { registered, eligible, selected, excluded, awaitingRecovery, fetchedToday };
+    return { registered, enabled, eligible, ineligible, selected, excluded, awaitingRecovery, fetchedToday };
   }, [devices, includedSet, telemetry]);
 
   const groupCards = useMemo(
@@ -123,13 +125,13 @@ export default function HostelAutomationDeviceSelection({
       if (groupFilter !== 'ALL' && (dev.hostel_group || '').toUpperCase() !== groupFilter) {
         return false;
       }
-      const isSelected = dev.is_enabled && includedSet.has(dev.device_id);
+      const isSelected = Boolean(dev.eligible_for_automation) && includedSet.has(dev.device_id);
       const upperName = (dev.name || '').toUpperCase();
       const isPending = pendingSet.has(upperName);
       const isFetched = coveredSet.has(upperName);
       if (stateFilter === 'SELECTED' && !isSelected) return false;
-      if (stateFilter === 'EXCLUDED' && (!dev.is_enabled || isSelected)) return false;
-      if (stateFilter === 'DISABLED' && dev.is_enabled) return false;
+      if (stateFilter === 'EXCLUDED' && (!dev.eligible_for_automation || isSelected)) return false;
+      if (stateFilter === 'DISABLED' && dev.eligible_for_automation) return false;
       if (stateFilter === 'PENDING' && !isPending) return false;
       if (stateFilter === 'FETCHED' && !isFetched) return false;
 
@@ -151,7 +153,7 @@ export default function HostelAutomationDeviceSelection({
     const nextSet = new Set(nextIds);
     const activeGroups = hostelGroups.filter((grp) => {
       const grpEligible = devices.filter(
-        (d) => (d.hostel_group || '').toUpperCase() === grp.toUpperCase() && d.is_enabled
+        (d) => (d.hostel_group || '').toUpperCase() === grp.toUpperCase() && Boolean(d.eligible_for_automation)
       );
       return grpEligible.length > 0 && grpEligible.every((d) => nextSet.has(d.device_id));
     });
@@ -161,7 +163,7 @@ export default function HostelAutomationDeviceSelection({
   const toggleGroupCard = (group) => {
     setLocalError('');
     const grpEligible = devices
-      .filter((d) => (d.hostel_group || '').toUpperCase() === group.toUpperCase() && d.is_enabled)
+      .filter((d) => (d.hostel_group || '').toUpperCase() === group.toUpperCase() && Boolean(d.eligible_for_automation))
       .map((d) => d.device_id);
     if (grpEligible.length === 0) return;
 
@@ -179,7 +181,7 @@ export default function HostelAutomationDeviceSelection({
   };
 
   const toggleSingleDevice = (dev) => {
-    if (!dev.is_enabled) return;
+    if (!dev.eligible_for_automation) return;
     setLocalError('');
     const nextSet = new Set(includedSet);
     if (nextSet.has(dev.device_id)) {
@@ -197,7 +199,7 @@ export default function HostelAutomationDeviceSelection({
     setLocalError('');
     const nextSet = new Set(includedSet);
     filteredDevices.forEach((d) => {
-      if (d.is_enabled) nextSet.add(d.device_id);
+      if (d.eligible_for_automation) nextSet.add(d.device_id);
     });
     const nextList = Array.from(nextSet);
     setPolicyMode('custom');
@@ -217,7 +219,7 @@ export default function HostelAutomationDeviceSelection({
 
   const selectAllDevices = () => {
     setLocalError('');
-    const allEligible = devices.filter((d) => d.is_enabled).map((d) => d.device_id);
+    const allEligible = devices.filter((d) => Boolean(d.eligible_for_automation)).map((d) => d.device_id);
     setPolicyMode('all');
     setSelectedGroups([...hostelGroups]);
     setSelectedIds(allEligible);
@@ -231,17 +233,17 @@ export default function HostelAutomationDeviceSelection({
   };
 
   const handleSave = async () => {
-    const enabledSelected = devices
-      .filter((d) => d.is_enabled && includedSet.has(d.device_id))
+    const eligibleSelected = devices
+      .filter((d) => Boolean(d.eligible_for_automation) && includedSet.has(d.device_id))
       .map((d) => d.device_id);
-    if (enabledSelected.length === 0) {
-      setLocalError('Select at least one enabled device before saving device scope.');
+    if (eligibleSelected.length === 0) {
+      setLocalError('Select at least one eligible device before saving device scope.');
       return;
     }
     setLocalError('');
-    const eligibleAll = devices.filter((d) => d.is_enabled).map((d) => d.device_id);
+    const eligibleAll = devices.filter((d) => Boolean(d.eligible_for_automation)).map((d) => d.device_id);
     const effectiveMode =
-      policyMode === 'all' && enabledSelected.length === eligibleAll.length ? 'all' : 'custom';
+      policyMode === 'all' && eligibleSelected.length === eligibleAll.length ? 'all' : 'custom';
 
     const excludedIds =
       effectiveMode === 'custom'
@@ -253,7 +255,7 @@ export default function HostelAutomationDeviceSelection({
       expected_registry_revision: scopeMeta?.registry_revision ?? null,
       policy_mode: effectiveMode,
       selected_groups: effectiveMode === 'all' ? [] : selectedGroups,
-      included_device_ids: effectiveMode === 'all' ? [] : enabledSelected,
+      included_device_ids: effectiveMode === 'all' ? [] : eligibleSelected,
       excluded_device_ids: excludedIds,
     });
   };
@@ -341,15 +343,11 @@ export default function HostelAutomationDeviceSelection({
         >
           {[
             { label: 'REGISTERED', value: stats.registered, accent: '#e5e7eb' },
-            { label: 'ELIGIBLE', value: stats.eligible, accent: '#e5e7eb' },
-            { label: 'SELECTED', value: stats.selected, accent: '#fff' },
-            { label: 'EXCLUDED', value: stats.excluded, accent: stats.excluded > 0 ? '#d1d5db' : '#666' },
-            {
-              label: 'AWAITING RECOVERY',
-              value: stats.awaitingRecovery,
-              accent: stats.awaitingRecovery > 0 ? '#f87171' : '#888',
-            },
-            { label: 'FETCHED TODAY', value: stats.fetchedToday, accent: '#e5e7eb' },
+            { label: 'ENABLED', value: stats.enabled, accent: '#d1d5db' },
+            { label: 'ELIGIBLE TARGETS', value: stats.eligible, accent: '#4ade80' },
+            { label: isDirty ? 'SELECTED (UNSAVED)' : 'SELECTED', value: stats.selected, accent: '#fff' },
+            { label: 'INELIGIBLE', value: stats.ineligible, accent: stats.ineligible > 0 ? '#fbbf24' : '#666' },
+            { label: 'FETCHED TODAY', value: stats.fetchedToday, accent: '#60a5fa' },
           ].map((stat) => (
             <div
               key={stat.label}
@@ -630,7 +628,8 @@ export default function HostelAutomationDeviceSelection({
                 </tr>
               ) : (
                 filteredDevices.map((dev) => {
-                  const isChecked = dev.is_enabled && includedSet.has(dev.device_id);
+                  const isEligible = Boolean(dev.eligible_for_automation);
+                  const isChecked = isEligible && includedSet.has(dev.device_id);
                   const upperName = (dev.name || '').toUpperCase();
                   const isPending = pendingSet.has(upperName);
                   const isNoLog = noLogSet.has(upperName);
@@ -641,6 +640,9 @@ export default function HostelAutomationDeviceSelection({
                   if (!dev.is_enabled) {
                     statusText = 'DISABLED';
                     statusColor = '#666';
+                  } else if (!isEligible) {
+                    statusText = 'INELIGIBLE';
+                    statusColor = '#fbbf24';
                   } else if (isPending) {
                     statusText = 'PENDING RETRY';
                     statusColor = '#f87171';
@@ -649,18 +651,19 @@ export default function HostelAutomationDeviceSelection({
                     statusColor = '#d1d5db';
                   } else if (isFetched) {
                     statusText = 'FETCHED TODAY';
-                    statusColor = '#fff';
+                    statusColor = '#4ade80';
                   }
 
                   return (
                     <tr
                       key={dev.device_id}
                       onClick={() => toggleSingleDevice(dev)}
+                      title={dev.ineligibility_reason || ''}
                       style={{
                         borderBottom: '1px solid #1d1d1d',
-                        cursor: dev.is_enabled ? 'pointer' : 'not-allowed',
+                        cursor: isEligible ? 'pointer' : 'not-allowed',
                         background: isChecked ? 'rgba(255,255,255,0.03)' : 'transparent',
-                        opacity: dev.is_enabled ? 1 : 0.55,
+                        opacity: isEligible ? 1 : 0.55,
                       }}
                     >
                       <td style={{ padding: '0.65rem 0.75rem' }}>
@@ -668,13 +671,18 @@ export default function HostelAutomationDeviceSelection({
                           type="checkbox"
                           aria-label={`Select ${dev.name}`}
                           checked={isChecked}
-                          disabled={!dev.is_enabled}
+                          disabled={!isEligible}
                           onChange={() => {}}
-                          style={{ accentColor: '#fff', cursor: dev.is_enabled ? 'pointer' : 'not-allowed' }}
+                          style={{ accentColor: '#fff', cursor: isEligible ? 'pointer' : 'not-allowed' }}
                         />
                       </td>
                       <td style={{ padding: '0.65rem 0.75rem', fontWeight: 700, color: isPending ? '#f87171' : '#fff' }}>
-                        {dev.name}
+                        <div>{dev.name}</div>
+                        {dev.ineligibility_reason && (
+                          <div style={{ fontSize: '0.62rem', color: '#fbbf24', fontWeight: 500, marginTop: '0.15rem' }}>
+                            {dev.ineligibility_reason}
+                          </div>
+                        )}
                       </td>
                       <td style={{ padding: '0.65rem 0.75rem', fontFamily: 'monospace', color: '#d1d5db' }}>
                         {dev.hostel_group}
