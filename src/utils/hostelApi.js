@@ -644,10 +644,31 @@ export function createHostelApiClient({
         );
       }
       if (!response.ok) {
+        const retryAfter = response.headers.get('retry-after');
+        let errSnippet = '';
+        try {
+          errSnippet = (await response.text()).slice(0, 300);
+        } catch {
+          errSnippet = '';
+        }
+        const isQuota =
+          response.status === 402 ||
+          /err_ngrok_3\d+|quota exceeded|bandwidth limit|monthly request limit/i.test(errSnippet);
         throw new HostelApiError({
           message: `Event stream connection failed (${response.status}).`,
           status: response.status,
-          errorCode: response.status === 401 ? 'AUTHENTICATION_FAILED' : 'SSE_CONNECTION_ERROR',
+          errorCode:
+            response.status === 401
+              ? 'AUTHENTICATION_FAILED'
+              : response.status === 403
+                ? 'FORBIDDEN'
+                : isQuota
+                  ? 'NGROK_QUOTA_EXHAUSTED'
+                  : response.status === 429
+                    ? 'RATE_LIMITED'
+                    : 'SSE_CONNECTION_ERROR',
+          retryAfter,
+          details: errSnippet ? { snippet: errSnippet } : null,
           endpoint: '/api/events/stream',
         });
       }

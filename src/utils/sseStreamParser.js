@@ -3,13 +3,127 @@
  * Zero DOM/React dependencies so it is deterministic and directly testable in Node.
  */
 
-const RECONNECT_SCHEDULE_MS = [1000, 2000, 5000, 15000, 30000, 60000];
+export const RECONNECT_SCHEDULE_MS = [1000, 2000, 5000, 15000, 30000, 60000];
+export const SSE_CIRCUIT_FAILURE_THRESHOLD = 5;
+export const SSE_CIRCUIT_COOLDOWN_1_MS = 15 * 60 * 1000;
+export const SSE_CIRCUIT_COOLDOWN_2_MS = 30 * 60 * 1000;
+export const FALLBACK_IDLE_MS = 180000;
+export const CIRCUIT_OPEN_IDLE_POLL_MS = 600000;
+export const FALLBACK_ACTIVE_MS = 12000;
 
 export function computeReconnectDelayMs(attempt, jitterRatio = 0.2, randomFn = Math.random) {
   const idx = Math.max(0, Math.min(RECONNECT_SCHEDULE_MS.length - 1, Number(attempt) || 0));
   const base = RECONNECT_SCHEDULE_MS[idx];
   const jitter = Math.round(base * jitterRatio * randomFn());
   return base + jitter;
+}
+
+export function parseRetryAfterMs(retryAfterValue, nowMs = Date.now()) {
+  if (retryAfterValue === null || retryAfterValue === undefined) return 0;
+  const raw = String(retryAfterValue).trim();
+  if (!raw) return 0;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    return Math.max(0, Math.round(Number(raw) * 1000));
+  }
+  const targetMs = Date.parse(raw);
+  if (Number.isFinite(targetMs)) {
+    return Math.max(0, targetMs - nowMs);
+  }
+  return 0;
+}
+
+export function classifyStreamFailure({
+  status = 0,
+  errorCode = '',
+  message = '',
+  bodyText = '',
+  retryAfter = null,
+  nowMs = Date.now(),
+} = {}) {
+  const combined = `${errorCode} ${message} ${bodyText}`;
+  const authStopped =
+    status === 401 || status === 403 || String(errorCode) === 'AUTHENTICATION_FAILED';
+  const quotaExhausted =
+    status === 402 ||
+    String(errorCode) === 'NGROK_QUOTA_EXHAUSTED' ||
+    /err_ngrok_3\d+|quota exceeded|bandwidth limit|monthly request limit|ngrok.*limit/i.test(
+      combined
+    );
+  const parsedRetry = parseRetryAfterMs(retryAfter, nowMs);
+  const rateLimited = status === 429 || String(errorCode) === 'RATE_LIMITED' || parsedRetry > 0;
+  const retryAfterMs = parsedRetry > 0 ? parsedRetry : status === 429 ? 30000 : 0;
+  return { authStopped, quotaExhausted, rateLimited, retryAfterMs };
+}
+
+export function evaluateCircuitTransition(
+  prevState = { consecutiveFailures: 0, circuitOpenRounds: 0 },
+  failureMeta = {},
+  { randomFn = Math.random } = {}
+) {
+  const prevFailures = Number(prevState?.consecutiveFailures || 0);
+  const prevRounds = Number(prevState?.circuitOpenRounds || 0);
+  const {
+    authStopped = false,
+    quotaExhausted = false,
+    rateLimited = false,
+    retryAfterMs = 0,
+  } = failureMeta || {};
+
+  if (authStopped) {
+    return {
+      consecutiveFailures: prevFailures + 1,
+      circuitOpenRounds: prevRounds,
+      circuitOpen: false,
+      authStopped: true,
+      quotaExhausted: false,
+      mode: 'AUTH_STOPPED',
+      nextReconnectDelayMs: null,
+      fallbackPollIntervalMs: null,
+    };
+  }
+
+  if (quotaExhausted) {
+    return {
+      consecutiveFailures: prevFailures + 1,
+      circuitOpenRounds: prevRounds + 1,
+      circuitOpen: true,
+      authStopped: false,
+      quotaExhausted: true,
+      mode: 'QUOTA_EXHAUSTED',
+      nextReconnectDelayMs: null,
+      fallbackPollIntervalMs: null,
+    };
+  }
+
+  const nextFailures = prevFailures + 1;
+  if (nextFailures >= SSE_CIRCUIT_FAILURE_THRESHOLD || rateLimited) {
+    const nextRounds = prevRounds + 1;
+    const baseCooldown =
+      nextRounds >= 2 ? SSE_CIRCUIT_COOLDOWN_2_MS : SSE_CIRCUIT_COOLDOWN_1_MS;
+    const nextDelay = Math.max(baseCooldown, retryAfterMs || 0);
+    return {
+      consecutiveFailures: nextFailures,
+      circuitOpenRounds: nextRounds,
+      circuitOpen: true,
+      authStopped: false,
+      quotaExhausted: false,
+      mode: 'CIRCUIT_OPEN',
+      nextReconnectDelayMs: nextDelay,
+      fallbackPollIntervalMs: CIRCUIT_OPEN_IDLE_POLL_MS,
+    };
+  }
+
+  const normalDelay = computeReconnectDelayMs(Math.max(0, nextFailures - 1), 0.2, randomFn);
+  return {
+    consecutiveFailures: nextFailures,
+    circuitOpenRounds: prevRounds,
+    circuitOpen: false,
+    authStopped: false,
+    quotaExhausted: false,
+    mode: nextFailures >= 2 ? 'FALLBACK_POLLING' : 'RECONNECTING',
+    nextReconnectDelayMs: Math.max(normalDelay, retryAfterMs || 0),
+    fallbackPollIntervalMs: FALLBACK_IDLE_MS,
+  };
 }
 
 export function computeSessionScopeId({ baseUrl = '', username = '' } = {}) {

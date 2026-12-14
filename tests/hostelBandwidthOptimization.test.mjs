@@ -35,10 +35,18 @@ assert.ok(autoSrc.includes('return 60000;'), 'Recovery wait must poll at 60s');
 assert.ok(autoSrc.includes('return 180000;'), 'Idle automation must poll at 180s');
 
 const combineSrc = fs.readFileSync(path.join(repoRoot, 'src/pages/hostel/HostelCombinePage.jsx'), 'utf8');
-assert.ok(combineSrc.includes('getIntervalMs: () => 5000'), 'Active report compilation must poll at 5s');
+assert.ok(
+  combineSrc.includes("realtime?.connectionMode === 'SSE_LIVE' ? 15000 : 5000") ||
+    combineSrc.includes('getIntervalMs: () => 5000'),
+  'Active report compilation must use 5s fallback (15s when SSE_LIVE)'
+);
 
 const sdkSrc = fs.readFileSync(path.join(repoRoot, 'src/pages/hostel/HostelOverviewPage.jsx'), 'utf8');
-assert.ok(sdkSrc.includes('getIntervalMs: () => 3500'), 'Active SDK pull must poll at 3-5s');
+assert.ok(
+  sdkSrc.includes("realtime?.connectionMode === 'SSE_LIVE' ? 15000 : 3500") ||
+    sdkSrc.includes('getIntervalMs: () => 3500'),
+  'Active SDK pull must use 3.5s fallback (15s when SSE_LIVE)'
+);
 
 // 3. Dynamically test createHostelApiClient + getHostelBaseUrl (ETag/304, dedupe, abort, invalidation, isolation)
 const hostelApiCode = fs.readFileSync(path.join(repoRoot, 'src/utils/hostelApi.js'), 'utf8');

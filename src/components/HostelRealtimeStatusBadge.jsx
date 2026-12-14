@@ -18,6 +18,15 @@ export default function HostelRealtimeStatusBadge() {
   } else if (mode === 'SSE_LIVE') {
     tone = 'success';
     label = 'Live Sync: SSE';
+  } else if (mode === 'CIRCUIT_OPEN') {
+    tone = 'warning';
+    label = 'Sync: Circuit Open';
+  } else if (mode === 'QUOTA_EXHAUSTED') {
+    tone = 'danger';
+    label = 'Sync: Quota Limit';
+  } else if (mode === 'AUTH_STOPPED') {
+    tone = 'danger';
+    label = 'Sync: Auth Required';
   } else if (mode === 'FALLBACK_POLLING') {
     tone = 'warning';
     label = 'Sync: Fallback';
@@ -26,10 +35,17 @@ export default function HostelRealtimeStatusBadge() {
     label = 'Sync: Offline';
   }
 
+  const circuitInfo = rt?.circuitState?.nextRetryAt
+    ? ` • Next retry: ${new Date(rt.circuitState.nextRetryAt).toLocaleTimeString()}`
+    : '';
+
   return (
     <HostelBadge
       tone={tone}
-      title={rt?.lastEventAt ? `Last realtime event: ${rt.lastEventAt}` : 'Event stream status'}
+      title={
+        (rt?.lastEventAt ? `Last realtime event: ${rt.lastEventAt}` : 'Event stream status') +
+        circuitInfo
+      }
     >
       {label}
     </HostelBadge>

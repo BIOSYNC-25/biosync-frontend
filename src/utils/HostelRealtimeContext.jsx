@@ -1,20 +1,23 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useHostelAuth } from './HostelAuthContext';
 import {
-  computeReconnectDelayMs,
+  CIRCUIT_OPEN_IDLE_POLL_MS,
+  FALLBACK_ACTIVE_MS,
+  FALLBACK_IDLE_MS,
+  classifyStreamFailure,
   computeSessionScopeId,
   createSseFrameParser,
   diffRevisionVectors,
+  evaluateCircuitTransition,
 } from './sseStreamParser';
 
 const HostelRealtimeContext = createContext(null);
 
-const IDLE_FALLBACK_POLL_MS = 180000;
-const ACTIVE_FALLBACK_POLL_MS = 12000;
 const SLEEP_GAP_THRESHOLD_MS = 90000;
 const STALL_HEARTBEAT_TIMEOUT_MS = 65000;
 const LEADER_TTL_MS = 9000;
 const LEADER_HEARTBEAT_MS = 3000;
+const RECONCILE_THROTTLE_MS = 3000;
 
 export const HostelRealtimeProvider = ({ children }) => {
   const { isAuthenticated, admin, expiresAt, baseUrl, hostelApi, clearHostelSession } = useHostelAuth();
@@ -36,6 +39,11 @@ export const HostelRealtimeProvider = ({ children }) => {
   const reconnectTimerRef = useRef(null);
   const fallbackTimerRef = useRef(null);
   const consecutiveFailuresRef = useRef(0);
+  const circuitOpenRoundsRef = useRef(0);
+  const fallbackPollIdleMsRef = useRef(FALLBACK_IDLE_MS);
+  const authBlockedRef = useRef(false);
+  const quotaStoppedRef = useRef(false);
+  const lastReconcileMsRef = useRef(0);
   const syncInFlightRef = useRef(false);
 
   const [connectionMode, setConnectionMode] = useState('CONNECTING');
@@ -43,6 +51,14 @@ export const HostelRealtimeProvider = ({ children }) => {
   const [lastEventSeq, setLastEventSeq] = useState(null);
   const [lastEventAt, setLastEventAt] = useState(null);
   const [syncSnapshot, setSyncSnapshot] = useState(null);
+  const [circuitState, setCircuitState] = useState({
+    circuitOpen: false,
+    openRounds: 0,
+    quotaExhausted: false,
+    authBlocked: false,
+    nextRetryAt: null,
+    fallbackPollIntervalMs: FALLBACK_IDLE_MS,
+  });
   const [syncConnectionState, setSyncConnectionState] = useState({
     isStale: false,
     consecutiveErrors: 0,
@@ -210,9 +226,15 @@ export const HostelRealtimeProvider = ({ children }) => {
     [hostelApi, clearHostelSession]
   );
 
-  const reconcileRevisions = useCallback(async () => {
-    if (!isAuthenticated) return null;
-    try {
+  const reconcileRevisions = useCallback(
+    async ({ force = false, minIntervalMs = RECONCILE_THROTTLE_MS } = {}) => {
+      if (!isAuthenticated || authBlockedRef.current) return null;
+      const nowMs = Date.now();
+      if (!force && nowMs - lastReconcileMsRef.current < minIntervalMs) {
+        return revisionsRef.current;
+      }
+      lastReconcileMsRef.current = nowMs;
+      try {
       const vec = await hostelApi.get('/api/events/revisions');
       if (!vec || !mountedRef.current) return vec;
       const prev = revisionsRef.current;
@@ -352,24 +374,37 @@ export const HostelRealtimeProvider = ({ children }) => {
     };
 
     const scheduleFallbackPoll = () => {
-      if (cancelled || fallbackTimerRef.current) return;
+      if (
+        cancelled ||
+        fallbackTimerRef.current ||
+        !isLeaderRef.current ||
+        authBlockedRef.current ||
+        quotaStoppedRef.current
+      ) {
+        return;
+      }
       const isActive =
         String(syncStatusRef.current || '').toUpperCase() === 'SYNCING' ||
         Boolean(revisionsRef.current?.active_sdk_job_id) ||
         Boolean(revisionsRef.current?.active_report_job_id);
-      const delay = isActive ? ACTIVE_FALLBACK_POLL_MS : IDLE_FALLBACK_POLL_MS;
+      const idleTargetMs = fallbackPollIdleMsRef.current || FALLBACK_IDLE_MS;
+      const delay = isActive ? FALLBACK_ACTIVE_MS : idleTargetMs;
       fallbackTimerRef.current = setTimeout(async () => {
         fallbackTimerRef.current = null;
-        if (cancelled) return;
+        if (cancelled || !isLeaderRef.current || authBlockedRef.current || quotaStoppedRef.current) {
+          return;
+        }
         if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-          await reconcileRevisions();
+          await reconcileRevisions({ minIntervalMs: 1000 });
         }
         scheduleFallbackPoll();
       }, delay);
     };
 
     const connectSseStream = async () => {
-      if (cancelled || !isLeaderRef.current) return;
+      if (cancelled || !isLeaderRef.current || authBlockedRef.current || quotaStoppedRef.current) {
+        return;
+      }
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         if (mountedRef.current) setConnectionMode('OFFLINE');
         return;
@@ -379,10 +414,17 @@ export const HostelRealtimeProvider = ({ children }) => {
       const abortController = new AbortController();
       streamAbortRef.current = abortController;
       if (mountedRef.current) {
-        setConnectionMode(consecutiveFailuresRef.current > 0 ? 'RECONNECTING' : 'CONNECTING');
+        setConnectionMode(
+          circuitOpenRoundsRef.current > 0
+            ? 'CIRCUIT_OPEN'
+            : consecutiveFailuresRef.current > 0
+              ? 'RECONNECTING'
+              : 'CONNECTING'
+        );
       }
 
       let stallTimer = null;
+      let lastFailureMeta = null;
       const resetStallTimer = () => {
         if (stallTimer) clearTimeout(stallTimer);
         stallTimer = setTimeout(() => {
@@ -398,11 +440,33 @@ export const HostelRealtimeProvider = ({ children }) => {
         if (cancelled || abortController.signal.aborted) return;
 
         consecutiveFailuresRef.current = 0;
+        circuitOpenRoundsRef.current = 0;
+        fallbackPollIdleMsRef.current = FALLBACK_IDLE_MS;
+        authBlockedRef.current = false;
+        quotaStoppedRef.current = false;
         if (fallbackTimerRef.current) {
           clearTimeout(fallbackTimerRef.current);
           fallbackTimerRef.current = null;
         }
-        if (mountedRef.current) setConnectionMode('SSE_LIVE');
+        if (mountedRef.current) {
+          setConnectionMode('SSE_LIVE');
+          setCircuitState({
+            circuitOpen: false,
+            openRounds: 0,
+            quotaExhausted: false,
+            authBlocked: false,
+            nextRetryAt: null,
+            fallbackPollIntervalMs: FALLBACK_IDLE_MS,
+          });
+          setSyncConnectionState((prev) => ({
+            ...prev,
+            isStale: false,
+            consecutiveErrors: 0,
+            lastError: null,
+            lastSuccessAt: Date.now(),
+            nextRetryMs: null,
+          }));
+        }
         if (bc) {
           try {
             bc.postMessage({ type: 'LEADER_STATE', mode: 'SSE_LIVE', leaderId: tabId });
@@ -443,13 +507,28 @@ export const HostelRealtimeProvider = ({ children }) => {
         parser.flush();
         if (shouldImmediateReconnect) {
           consecutiveFailuresRef.current = 0;
+          circuitOpenRoundsRef.current = 0;
         }
       } catch (err) {
-        if (err?.status === 401 || cancelled) {
+        if (cancelled) return;
+        lastFailureMeta = classifyStreamFailure({
+          status: err?.status || 0,
+          errorCode: err?.errorCode || '',
+          message: err?.message || '',
+          bodyText: err?.details?.snippet || '',
+          retryAfter: err?.retryAfter || null,
+        });
+        if (lastFailureMeta.authStopped) {
+          authBlockedRef.current = true;
+          clearTimers();
+          if (mountedRef.current) {
+            setConnectionMode('AUTH_STOPPED');
+            setCircuitState((prev) => ({ ...prev, authBlocked: true, nextRetryAt: null }));
+          }
           return;
         }
-        if (!abortController.signal.aborted) {
-          consecutiveFailuresRef.current += 1;
+        if (abortController.signal.aborted && !lastFailureMeta.rateLimited && !lastFailureMeta.quotaExhausted) {
+          lastFailureMeta = null;
         }
       } finally {
         if (stallTimer) clearTimeout(stallTimer);
@@ -458,15 +537,70 @@ export const HostelRealtimeProvider = ({ children }) => {
         }
       }
 
-      if (!cancelled && isLeaderRef.current) {
-        const failCount = consecutiveFailuresRef.current;
-        if (failCount >= 2) {
-          if (mountedRef.current) setConnectionMode('FALLBACK_POLLING');
-          scheduleFallbackPoll();
-        } else if (failCount > 0 && mountedRef.current) {
-          setConnectionMode('RECONNECTING');
+      if (!cancelled && isLeaderRef.current && !authBlockedRef.current) {
+        if (lastFailureMeta !== null) {
+          const transition = evaluateCircuitTransition(
+            {
+              consecutiveFailures: consecutiveFailuresRef.current,
+              circuitOpenRounds: circuitOpenRoundsRef.current,
+            },
+            lastFailureMeta
+          );
+          consecutiveFailuresRef.current = transition.consecutiveFailures;
+          circuitOpenRoundsRef.current = transition.circuitOpenRounds;
+          fallbackPollIdleMsRef.current =
+            transition.fallbackPollIntervalMs || CIRCUIT_OPEN_IDLE_POLL_MS;
+          quotaStoppedRef.current = transition.quotaExhausted;
+
+          const nextRetryAt =
+            transition.nextReconnectDelayMs !== null
+              ? Date.now() + transition.nextReconnectDelayMs
+              : null;
+
+          if (mountedRef.current) {
+            setConnectionMode(transition.mode);
+            setCircuitState({
+              circuitOpen: transition.circuitOpen,
+              openRounds: transition.circuitOpenRounds,
+              quotaExhausted: transition.quotaExhausted,
+              authBlocked: transition.authStopped,
+              nextRetryAt,
+              fallbackPollIntervalMs: transition.fallbackPollIntervalMs,
+            });
+            setSyncConnectionState((prev) => ({
+              ...prev,
+              isStale: true,
+              consecutiveErrors: transition.consecutiveFailures,
+              nextRetryMs: transition.nextReconnectDelayMs,
+            }));
+          }
+
+          if (bc) {
+            try {
+              bc.postMessage({ type: 'LEADER_STATE', mode: transition.mode, leaderId: tabId });
+            } catch {
+              // Ignore
+            }
+          }
+
+          if (transition.authStopped || transition.quotaExhausted || transition.nextReconnectDelayMs === null) {
+            clearTimers();
+            return;
+          }
+
+          if (transition.consecutiveFailures >= 2) {
+            scheduleFallbackPoll();
+          }
+
+          reconnectTimerRef.current = setTimeout(() => {
+            reconnectTimerRef.current = null;
+            connectSseStream();
+          }, transition.nextReconnectDelayMs);
+          return;
         }
-        const delayMs = failCount === 0 ? 500 : computeReconnectDelayMs(failCount - 1);
+
+        // Clean rollover or stream EOF without transport error -> quick re-establish with Last-Event-ID
+        const delayMs = 500;
         reconnectTimerRef.current = setTimeout(() => {
           reconnectTimerRef.current = null;
           connectSseStream();
@@ -634,6 +768,7 @@ export const HostelRealtimeProvider = ({ children }) => {
       lastEventAt,
       syncSnapshot,
       syncConnectionState,
+      circuitState,
       setSyncSnapshot,
       refreshSyncSnapshot: fetchSyncStatusSnapshot,
       reconcileRevisions,
@@ -646,6 +781,7 @@ export const HostelRealtimeProvider = ({ children }) => {
       lastEventAt,
       syncSnapshot,
       syncConnectionState,
+      circuitState,
       fetchSyncStatusSnapshot,
       reconcileRevisions,
       subscribe,
