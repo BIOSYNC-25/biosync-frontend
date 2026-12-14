@@ -200,7 +200,14 @@ const runClientTests = async () => {
   const slowRes = await p2;
   assert.equal(slowRes.ok, true);
 
-  console.log('PASS: Hostel bandwidth optimization frontend checks (adaptive polling, ETag 304, dedupe, isolation) passed.');
+  // Independent Hostel Group Registry & Optional Device Mapping regression checks
+  const devicesPageSrc = fs.readFileSync(path.join(repoRoot, 'src/pages/hostel/HostelDevicesPage.jsx'), 'utf8');
+  assert.ok(devicesPageSrc.includes('/api/data/hostels?scope=device_assignment'), 'Device Management must load assignable groups independently of active Excel worksheets');
+  assert.ok(devicesPageSrc.includes('MANAGE GROUPS'), 'Device Management must provide inline Manage Groups control');
+  assert.ok(devicesPageSrc.includes('UNMAPPED'), 'Device Management must display UNMAPPED badge cleanly');
+  assert.doesNotMatch(devicesPageSrc, /Select at least one mapped class sheet/, 'Device registration must not enforce mandatory class sheet mapping');
+
+  console.log('PASS: Hostel bandwidth optimization frontend checks (adaptive polling, ETag 304, dedupe, isolation, group decoupling) passed.');
 };
 
 await runClientTests();

@@ -249,7 +249,7 @@ export function createHostelApiClient({
     WORKBOOK_SYNC_COMPLETED: ['/api/data/sync/status', '/api/data/overview', '/api/dashboard', '/api/reports/overview'],
     WORKBOOK_SYNC_FAILED: ['/api/data/sync/status'],
     ATTENDANCE_UPDATED: ['/api/data/overview', '/api/data/residents', '/api/data/worksheets', '/api/dashboard', '/api/reports'],
-    DEVICE_REGISTRY_UPDATED: ['/api/devices', '/api/dashboard', '/api/automation', '/api/sync/status'],
+    DEVICE_REGISTRY_UPDATED: ['/api/devices', '/api/data/hostels', '/api/data/worksheets', '/api/dashboard', '/api/automation', '/api/sync/status'],
     SDK_JOB_UPDATED: ['/api/sync', '/api/dashboard', '/api/automation/status'],
     REPORT_UPDATED: ['/api/reports', '/api/automation/status'],
     AUTOMATION_UPDATED: ['/api/automation', '/api/dashboard/overview'],

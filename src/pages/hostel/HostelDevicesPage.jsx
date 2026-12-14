@@ -30,7 +30,18 @@ export default function HostelDevicesPage() {
   const [devices, setDevices] = useState([]);
   const [registryStatus, setRegistryStatus] = useState(null);
   const [availableWorksheets, setAvailableWorksheets] = useState([]);
+  const [hostelGroupObjects, setHostelGroupObjects] = useState([]);
   const [hostelGroups, setHostelGroups] = useState(['BH1', 'BH2', 'GH1', 'GH2']);
+
+  // Manage Groups Sub-Panel State
+  const [manageGroupsOpen, setManageGroupsOpen] = useState(false);
+  const [newGroupCode, setNewGroupCode] = useState('');
+  const [newGroupName, setNewGroupName] = useState('');
+  const [groupActionLoading, setGroupActionLoading] = useState(false);
+  const [groupPanelError, setGroupPanelError] = useState('');
+  const [groupPanelNotice, setGroupPanelNotice] = useState('');
+  const [editingGroup, setEditingGroup] = useState(null); // { id, revision, code, originalCode, display_name, hasSheets, renameWorksheets, confirmMigration }
+  const [deletingGroup, setDeletingGroup] = useState(null); // { id, revision, code, deviceCount, reassignTo }
 
   const [searchQuery, setSearchQuery] = useState('');
   const [hostelFilter, setHostelFilter] = useState('');
@@ -71,16 +82,21 @@ export default function HostelDevicesPage() {
         hostelApi.get('/api/devices'),
         hostelApi.get('/api/devices/registry/status'),
         hostelApi.get('/api/data/worksheets?active_only=true'),
-        hostelApi.get('/api/data/hostels'),
+        hostelApi.get('/api/data/hostels?scope=device_assignment'),
       ]);
-      setDevices(devRes.items || []);
+      const loadedDevices = devRes.items || [];
+      setDevices(loadedDevices);
       setRegistryStatus(regRes || null);
       const sheets = (wsRes.items || [])
         .filter((w) => w.is_operational !== false && w.is_active !== false)
         .map((w) => w.worksheet_name);
       setAvailableWorksheets(sheets);
-      const hgs = (hgRes.items || []).filter((g) => g.is_active).map((g) => g.code);
-      if (hgs.length > 0) setHostelGroups(hgs);
+      const groupObjs = hgRes.items || [];
+      setHostelGroupObjects(groupObjs);
+      const assignableCodes = groupObjs.map((g) => g.code);
+      const deviceGroupCodes = loadedDevices.map((d) => d.hostel_group).filter(Boolean);
+      const mergedGroups = Array.from(new Set([...assignableCodes, ...deviceGroupCodes]));
+      if (mergedGroups.length > 0) setHostelGroups(mergedGroups);
     } catch (err) {
       setError(err);
     } finally {
@@ -96,7 +112,12 @@ export default function HostelDevicesPage() {
     hostelApi,
     enabled: true,
     onRevisionChanged: () => {
-      if (!modalMode && !deleteTarget && !revisionsModal) {
+      if (!modalMode && !deleteTarget && !revisionsModal && !manageGroupsOpen) {
+        loadData();
+      }
+    },
+    onDeviceRegistryChanged: () => {
+      if (!modalMode && !deleteTarget && !revisionsModal && !manageGroupsOpen) {
         loadData();
       }
     },
@@ -167,11 +188,146 @@ export default function HostelDevicesPage() {
   };
 
   const closeModal = () => {
-    if (submitting) return;
+    if (submitting || groupActionLoading) return;
     setModalMode(null);
     setModalError('');
     setFormErrors({});
     setConnectionResult(null);
+  };
+
+  const openManageGroups = () => {
+    setGroupPanelError('');
+    setGroupPanelNotice('');
+    setEditingGroup(null);
+    setDeletingGroup(null);
+    setManageGroupsOpen(true);
+  };
+
+  const refreshGroupsAndPreserveForm = async (selectGroupCode = null, oldCode = null) => {
+    const [hgRes, devRes] = await Promise.all([
+      hostelApi.get('/api/data/hostels?scope=device_assignment', { bypassEtag: true }),
+      hostelApi.get('/api/devices', { bypassEtag: true }),
+    ]);
+    const groupObjs = hgRes.items || [];
+    const loadedDevices = devRes.items || [];
+    setHostelGroupObjects(groupObjs);
+    setDevices(loadedDevices);
+    const mergedGroups = Array.from(
+      new Set([...groupObjs.map((g) => g.code), ...loadedDevices.map((d) => d.hostel_group).filter(Boolean)])
+    );
+    if (mergedGroups.length > 0) setHostelGroups(mergedGroups);
+
+    setFormData((prev) => {
+      let nextGroup = prev.hostel_group;
+      if (selectGroupCode && (!oldCode || prev.hostel_group === oldCode || modalMode)) {
+        nextGroup = selectGroupCode;
+      } else if (mergedGroups.length > 0 && !mergedGroups.includes(prev.hostel_group)) {
+        nextGroup = mergedGroups[0];
+      }
+      return { ...prev, hostel_group: nextGroup };
+    });
+    if (oldCode && selectGroupCode && hostelFilter === oldCode) {
+      setHostelFilter(selectGroupCode);
+    }
+  };
+
+  const handleCreateGroup = async (e) => {
+    e.preventDefault();
+    if (groupActionLoading) return;
+    const code = newGroupCode.trim().toUpperCase();
+    const displayName = (newGroupName.trim() || code);
+    if (code.length < 2) {
+      setGroupPanelError('Group code must be at least 2 characters.');
+      return;
+    }
+    setGroupActionLoading(true);
+    setGroupPanelError('');
+    setGroupPanelNotice('');
+    try {
+      const res = await hostelApi.post('/api/data/hostels', {
+        code,
+        display_name: displayName,
+        is_device_assignable: true,
+        is_active: false,
+      });
+      const created = res.hostel;
+      setNewGroupCode('');
+      setNewGroupName('');
+      await refreshGroupsAndPreserveForm(created.code, null);
+      setGroupPanelNotice(`Created Hostel group '${created.code}' and selected it for device assignment.`);
+    } catch (err) {
+      setGroupPanelError(err?.message || 'Unable to create Hostel group.');
+    } finally {
+      setGroupActionLoading(false);
+    }
+  };
+
+  const handleSaveEditGroup = async (e) => {
+    e.preventDefault();
+    if (!editingGroup || groupActionLoading) return;
+    const code = editingGroup.code.trim().toUpperCase();
+    const displayName = editingGroup.display_name.trim();
+    if (code.length < 2 || displayName.length < 2) {
+      setGroupPanelError('Group code and display name must each be at least 2 characters.');
+      return;
+    }
+    setGroupActionLoading(true);
+    setGroupPanelError('');
+    setGroupPanelNotice('');
+    try {
+      const res = await hostelApi.put(`/api/data/hostels/${encodeURIComponent(editingGroup.id)}`, {
+        expected_revision: editingGroup.revision,
+        code,
+        display_name: displayName,
+        rename_worksheets: Boolean(editingGroup.renameWorksheets),
+        confirm_migration: Boolean(editingGroup.confirmMigration),
+      });
+      const updated = res.hostel;
+      const oldCode = editingGroup.originalCode;
+      setEditingGroup(null);
+      await refreshGroupsAndPreserveForm(
+        formData.hostel_group === oldCode ? updated.code : null,
+        oldCode
+      );
+      setGroupPanelNotice(`Updated Hostel group '${updated.code}' (${updated.display_name}, v${updated.revision}).`);
+    } catch (err) {
+      setGroupPanelError(err?.message || 'Unable to update Hostel group.');
+    } finally {
+      setGroupActionLoading(false);
+    }
+  };
+
+  const handleDeleteOrArchiveGroup = async () => {
+    if (!deletingGroup || groupActionLoading) return;
+    if (deletingGroup.deviceCount > 0 && !deletingGroup.reassignTo) {
+      setGroupPanelError('Select a target Hostel group to reassign dependent devices.');
+      return;
+    }
+    setGroupActionLoading(true);
+    setGroupPanelError('');
+    setGroupPanelNotice('');
+    try {
+      const params = new URLSearchParams({ expected_revision: String(deletingGroup.revision) });
+      if (deletingGroup.reassignTo) params.set('reassign_devices_to', deletingGroup.reassignTo);
+      const res = await hostelApi.delete(
+        `/api/data/hostels/${encodeURIComponent(deletingGroup.id)}?${params.toString()}`
+      );
+      const removedCode = deletingGroup.code;
+      const targetCode = res.reassigned_devices_to || '';
+      setDeletingGroup(null);
+      await refreshGroupsAndPreserveForm(
+        formData.hostel_group === removedCode ? targetCode : null,
+        removedCode
+      );
+      setGroupPanelNotice(
+        `Group '${removedCode}' ${String(res.action || 'REMOVED').toLowerCase()}` +
+          (res.reassigned_device_count ? ` (${res.reassigned_device_count} device(s) reassigned to ${targetCode}).` : '.')
+      );
+    } catch (err) {
+      setGroupPanelError(err?.message || 'Unable to remove or archive Hostel group.');
+    } finally {
+      setGroupActionLoading(false);
+    }
   };
 
   const toggleSheet = (sheetName) => {
@@ -237,9 +393,6 @@ export default function HostelDevicesPage() {
     }
     if (!formData.hostel_group.trim()) {
       errs.hostel_group = 'Hostel group is required.';
-    }
-    if (!formData.selectedSheets || formData.selectedSheets.length === 0) {
-      errs.sheets = 'Select at least one mapped class sheet.';
     }
     setFormErrors(errs);
     return Object.keys(errs).length === 0;
@@ -454,6 +607,26 @@ export default function HostelDevicesPage() {
           >
             <ShieldCheck size={14} />
             <span>{batchAuthorizing ? 'AUTHORIZING...' : 'AUTHORIZE ELIGIBLE'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={openManageGroups}
+            style={{
+              padding: '0.48rem 0.85rem',
+              background: '#141414',
+              border: '1px solid #2a2a2a',
+              color: '#ddd',
+              borderRadius: '2px',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.35rem',
+              fontSize: '0.72rem',
+              fontWeight: 800,
+              letterSpacing: '0.04em',
+            }}
+          >
+            <span>MANAGE GROUPS</span>
           </button>
           <button
             type="button"
@@ -674,6 +847,8 @@ export default function HostelDevicesPage() {
                       const unavailSheets = Array.isArray(dev.unavailable_worksheets)
                         ? dev.unavailable_worksheets
                         : [];
+                      const isUnmapped = !dev.worksheets || dev.worksheets.length === 0;
+                      const noActiveSheets = !isUnmapped && activeSheets.length === 0;
                       return (
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.3rem', maxWidth: '380px', alignItems: 'center' }}>
                           {activeSheets.map((wsName) => (
@@ -694,10 +869,15 @@ export default function HostelDevicesPage() {
                               {wsName}
                             </span>
                           ))}
-                          {activeSheets.length === 0 && (
-                            <span style={{ fontSize: '0.68rem', color: '#888', fontStyle: 'italic' }}>
-                              No active sheets
-                            </span>
+                          {isUnmapped && (
+                            <HostelBadge tone="warning">
+                              UNMAPPED
+                            </HostelBadge>
+                          )}
+                          {noActiveSheets && (
+                            <HostelBadge tone="warning">
+                              NO ACTIVE WORKSHEETS
+                            </HostelBadge>
                           )}
                           {unavailSheets.length > 0 && (
                             <span
@@ -939,7 +1119,7 @@ export default function HostelDevicesPage() {
               )}
 
               {/* Device Name + Hostel Group */}
-              <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '0.9rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 1fr', gap: '0.9rem' }}>
                 <div>
                   <label className="input-label" htmlFor="hostel_dev_name">
                     DEVICE NAME <span style={{ color: '#f87171' }}>*</span>
@@ -967,9 +1147,29 @@ export default function HostelDevicesPage() {
                 </div>
 
                 <div>
-                  <label className="input-label" htmlFor="hostel_dev_group">
-                    HOSTEL GROUP <span style={{ color: '#f87171' }}>*</span>
-                  </label>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.35rem', gap: '0.4rem', flexWrap: 'nowrap' }}>
+                    <label className="input-label" htmlFor="hostel_dev_group" style={{ margin: 0, whiteSpace: 'nowrap' }}>
+                      HOSTEL GROUP <span style={{ color: '#f87171' }}>*</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={openManageGroups}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        color: '#93c5fd',
+                        fontSize: '0.64rem',
+                        fontWeight: 800,
+                        letterSpacing: '0.05em',
+                        cursor: 'pointer',
+                        padding: 0,
+                        whiteSpace: 'nowrap',
+                        textDecoration: 'underline',
+                      }}
+                    >
+                      MANAGE GROUPS
+                    </button>
+                  </div>
                   <select
                     id="hostel_dev_group"
                     className="input-tech"
@@ -983,11 +1183,17 @@ export default function HostelDevicesPage() {
                       borderColor: formErrors.hostel_group ? '#7f1d1d' : '#222',
                     }}
                   >
-                    {hostelGroups.map((g) => (
-                      <option key={g} value={g}>
-                        {g}
-                      </option>
-                    ))}
+                    {hostelGroups.map((g) => {
+                      const obj = hostelGroupObjects.find((x) => x.code === g);
+                      const label = obj
+                        ? `${obj.code}${!obj.has_active_worksheets ? ' (No active sheets)' : ''}`
+                        : g;
+                      return (
+                        <option key={g} value={g}>
+                          {label}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               </div>
@@ -1122,10 +1328,10 @@ export default function HostelDevicesPage() {
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.45rem' }}>
                   <label className="input-label" style={{ margin: 0 }}>
-                    MAPPED CLASS / CLASSES <span style={{ color: '#f87171' }}>*</span>
+                    MAPPED CLASS / CLASSES <span style={{ color: '#777', fontWeight: 700 }}>(OPTIONAL)</span>
                   </label>
-                  <span style={{ fontSize: '0.65rem', color: '#888', fontWeight: 700 }}>
-                    {formData.selectedSheets.length} SELECTED
+                  <span style={{ fontSize: '0.65rem', color: formData.selectedSheets.length === 0 ? '#d69e2e' : '#888', fontWeight: 700 }}>
+                    {formData.selectedSheets.length === 0 ? 'UNMAPPED (MAP LATER)' : `${formData.selectedSheets.length} SELECTED`}
                   </span>
                 </div>
 
@@ -1180,8 +1386,8 @@ export default function HostelDevicesPage() {
                       </span>
                     ))
                   ) : (
-                    <span style={{ color: '#555', fontSize: '0.7rem', fontStyle: 'italic', paddingLeft: '0.25rem' }}>
-                      No classes selected yet. Choose one or more from the list below.
+                    <span style={{ color: '#888', fontSize: '0.7rem', fontStyle: 'italic', paddingLeft: '0.25rem' }}>
+                      No mapped classes yet. You can save this device unmapped and assign worksheets later.
                     </span>
                   )}
                 </div>
@@ -1402,6 +1608,318 @@ export default function HostelDevicesPage() {
           >
             {deleting ? 'Deactivating...' : 'Confirm Deactivate'}
           </button>
+        </div>
+      </HostelModal>
+
+      {/* Manage Independent Hostel Groups Modal (preserves open Add/Edit Device form inputs) */}
+      <HostelModal
+        open={manageGroupsOpen}
+        title="Manage Registered Hostel Groups"
+        onClose={() => !groupActionLoading && setManageGroupsOpen(false)}
+        maxWidth="660px"
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <p style={{ margin: 0, fontSize: '0.75rem', color: '#9ca3af', lineHeight: 1.5 }}>
+            Independent Hostel group registry for biometric device assignment. Groups without Excel sheets remain assignable here without affecting active Student Management or current-day report scopes.
+          </p>
+
+          {groupPanelError && (
+            <div role="alert" style={{ padding: '0.65rem 0.8rem', background: '#241212', border: '1px solid #5c2323', borderLeft: '3px solid #f87171', color: '#fca5a5', fontSize: '0.75rem', borderRadius: '2px' }}>
+              {groupPanelError}
+            </div>
+          )}
+          {groupPanelNotice && (
+            <div role="status" style={{ padding: '0.65rem 0.8rem', background: '#0e2014', border: '1px solid #22543d', borderLeft: '3px solid #4ade80', color: '#86efac', fontSize: '0.75rem', borderRadius: '2px' }}>
+              {groupPanelNotice}
+            </div>
+          )}
+
+          {/* Create Group Form */}
+          <form
+            onSubmit={handleCreateGroup}
+            style={{
+              background: '#0a0a0a',
+              border: '1px solid #222',
+              padding: '0.85rem',
+              borderRadius: '2px',
+              display: 'grid',
+              gridTemplateColumns: '1fr 1.6fr auto',
+              gap: '0.6rem',
+              alignItems: 'end',
+            }}
+          >
+            <div>
+              <label className="input-label" htmlFor="hg_new_code">NEW GROUP CODE</label>
+              <input
+                id="hg_new_code"
+                type="text"
+                className="input-tech"
+                value={newGroupCode}
+                onChange={(e) => setNewGroupCode(e.target.value.toUpperCase())}
+                placeholder="e.g. BH3 or PG-1"
+                style={{ backgroundColor: '#121212', borderColor: '#2a2a2a', fontFamily: 'monospace' }}
+              />
+            </div>
+            <div>
+              <label className="input-label" htmlFor="hg_new_name">DISPLAY LABEL</label>
+              <input
+                id="hg_new_name"
+                type="text"
+                className="input-tech"
+                value={newGroupName}
+                onChange={(e) => setNewGroupName(e.target.value)}
+                placeholder="e.g. Boys Hostel 3"
+                style={{ backgroundColor: '#121212', borderColor: '#2a2a2a' }}
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={groupActionLoading}
+              style={{
+                padding: '0.56rem 0.95rem',
+                background: '#fff',
+                color: '#000',
+                border: 'none',
+                borderRadius: '2px',
+                fontSize: '0.72rem',
+                fontWeight: 900,
+                letterSpacing: '0.06em',
+                cursor: groupActionLoading ? 'wait' : 'pointer',
+              }}
+            >
+              CREATE GROUP
+            </button>
+          </form>
+
+          {/* Edit Group Subform */}
+          {editingGroup && (
+            <form
+              onSubmit={handleSaveEditGroup}
+              style={{
+                background: '#121212',
+                border: '1px solid #333',
+                padding: '0.85rem',
+                borderRadius: '2px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.65rem',
+              }}
+            >
+              <div style={{ fontSize: '0.74rem', fontWeight: 800, color: '#fff' }}>
+                EDIT HOSTEL GROUP: <span style={{ fontFamily: 'monospace' }}>{editingGroup.originalCode}</span> (v{editingGroup.revision})
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr', gap: '0.6rem' }}>
+                <div>
+                  <label className="input-label" htmlFor="hg_edit_code">GROUP CODE</label>
+                  <input
+                    id="hg_edit_code"
+                    type="text"
+                    className="input-tech"
+                    value={editingGroup.code}
+                    onChange={(e) => setEditingGroup({ ...editingGroup, code: e.target.value.toUpperCase() })}
+                    style={{ backgroundColor: '#0a0a0a', borderColor: '#2a2a2a', fontFamily: 'monospace' }}
+                  />
+                </div>
+                <div>
+                  <label className="input-label" htmlFor="hg_edit_name">DISPLAY LABEL</label>
+                  <input
+                    id="hg_edit_name"
+                    type="text"
+                    className="input-tech"
+                    value={editingGroup.display_name}
+                    onChange={(e) => setEditingGroup({ ...editingGroup, display_name: e.target.value })}
+                    style={{ backgroundColor: '#0a0a0a', borderColor: '#2a2a2a' }}
+                  />
+                </div>
+              </div>
+              {editingGroup.hasSheets && editingGroup.code.trim().toUpperCase() !== editingGroup.originalCode && (
+                <div style={{ fontSize: '0.72rem', color: '#fcd34d', background: '#1c1810', border: '1px solid #543d28', padding: '0.55rem 0.7rem', borderRadius: '2px', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                  <span>
+                    Active Excel worksheets exist under {editingGroup.originalCode}. To avoid silent Excel mutation, confirm coordinated prefix migration or edit Display Label only:
+                  </span>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(editingGroup.renameWorksheets && editingGroup.confirmMigration)}
+                      onChange={(e) =>
+                        setEditingGroup({
+                          ...editingGroup,
+                          renameWorksheets: e.target.checked,
+                          confirmMigration: e.target.checked,
+                        })
+                      }
+                    />
+                    <span>Coordinated Excel worksheet prefix &amp; roster migration</span>
+                  </label>
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button
+                  type="button"
+                  onClick={() => setEditingGroup(null)}
+                  style={{ padding: '0.42rem 0.8rem', background: 'transparent', border: '1px solid #333', color: '#bbb', fontSize: '0.7rem', fontWeight: 700, borderRadius: '2px', cursor: 'pointer' }}
+                >
+                  CANCEL
+                </button>
+                <button
+                  type="submit"
+                  disabled={groupActionLoading}
+                  style={{ padding: '0.42rem 0.9rem', background: '#fff', border: 'none', color: '#000', fontSize: '0.7rem', fontWeight: 900, borderRadius: '2px', cursor: 'pointer' }}
+                >
+                  SAVE GROUP
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Safe Delete / Reassign Subform */}
+          {deletingGroup && (
+            <div
+              style={{
+                background: '#1c1212',
+                border: '1px solid #5c2323',
+                padding: '0.85rem',
+                borderRadius: '2px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '0.65rem',
+              }}
+            >
+              <div style={{ fontSize: '0.74rem', fontWeight: 800, color: '#fca5a5' }}>
+                REMOVE / ARCHIVE GROUP: {deletingGroup.code}
+              </div>
+              {deletingGroup.deviceCount > 0 ? (
+                <div>
+                  <p style={{ margin: '0 0 0.45rem 0', fontSize: '0.74rem', color: '#e5e7eb' }}>
+                    {deletingGroup.deviceCount} registered device(s) belong to <strong>{deletingGroup.code}</strong>. Select a target group to safely reassign them (preserving mappings &amp; authorizations):
+                  </p>
+                  <select
+                    aria-label="Reassign dependent devices to group"
+                    className="input-tech"
+                    value={deletingGroup.reassignTo}
+                    onChange={(e) => setDeletingGroup({ ...deletingGroup, reassignTo: e.target.value })}
+                    style={{ backgroundColor: '#0a0a0a', borderColor: '#333' }}
+                  >
+                    <option value="">Select target group...</option>
+                    {hostelGroupObjects
+                      .filter((g) => g.code !== deletingGroup.code && !g.is_archived)
+                      .map((g) => (
+                        <option key={g.id} value={g.code}>
+                          {g.code} — {g.display_name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              ) : (
+                <p style={{ margin: 0, fontSize: '0.74rem', color: '#e5e7eb' }}>
+                  Confirm removing unused group <strong>{deletingGroup.code}</strong> (historical records, if any, are preserved safely by archival).
+                </p>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button
+                  type="button"
+                  onClick={() => setDeletingGroup(null)}
+                  style={{ padding: '0.42rem 0.8rem', background: 'transparent', border: '1px solid #333', color: '#bbb', fontSize: '0.7rem', fontWeight: 700, borderRadius: '2px', cursor: 'pointer' }}
+                >
+                  CANCEL
+                </button>
+                <button
+                  type="button"
+                  disabled={groupActionLoading}
+                  onClick={handleDeleteOrArchiveGroup}
+                  style={{ padding: '0.42rem 0.9rem', background: '#7f1d1d', border: 'none', color: '#fff', fontSize: '0.7rem', fontWeight: 900, borderRadius: '2px', cursor: 'pointer' }}
+                >
+                  CONFIRM REMOVE
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Existing Registered Groups Table */}
+          <div style={{ maxHeight: '260px', overflowY: 'auto', border: '1px solid #222', borderRadius: '2px', background: '#0a0a0a' }}>
+            {hostelGroupObjects.map((g) => (
+              <div
+                key={g.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.75rem',
+                  padding: '0.6rem 0.8rem',
+                  borderBottom: '1px solid #1a1a1a',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
+                    <strong style={{ color: '#fff', fontSize: '0.78rem', fontFamily: 'monospace' }}>{g.code}</strong>
+                    <span style={{ color: '#ccc', fontSize: '0.74rem' }}>{g.display_name}</span>
+                    <HostelBadge tone={g.has_active_worksheets ? 'success' : 'neutral'}>
+                      {g.has_active_worksheets ? `${g.worksheet_count} ACTIVE SHEETS` : 'NO ACTIVE SHEETS'}
+                    </HostelBadge>
+                    <HostelBadge tone="neutral">{g.device_count || 0} DEVICES</HostelBadge>
+                  </div>
+                  <div style={{ fontSize: '0.64rem', color: '#666', fontFamily: 'monospace' }}>
+                    {g.id} • v{g.revision}
+                  </div>
+                </div>
+                <div style={{ display: 'inline-flex', gap: '0.35rem' }}>
+                  <button
+                    type="button"
+                    aria-label={`Edit group ${g.code}`}
+                    onClick={() => {
+                      setGroupPanelError('');
+                      setGroupPanelNotice('');
+                      setDeletingGroup(null);
+                      setEditingGroup({
+                        id: g.id,
+                        revision: g.revision,
+                        code: g.code,
+                        originalCode: g.code,
+                        display_name: g.display_name,
+                        hasSheets: Boolean(g.has_active_worksheets),
+                        renameWorksheets: false,
+                        confirmMigration: false,
+                      });
+                    }}
+                    style={{ padding: '0.3rem 0.55rem', background: 'transparent', border: '1px solid #333', color: '#ccc', fontSize: '0.67rem', fontWeight: 700, borderRadius: '2px', cursor: 'pointer' }}
+                  >
+                    RENAME
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Remove group ${g.code}`}
+                    disabled={Boolean(g.has_active_worksheets)}
+                    title={g.has_active_worksheets ? 'Remove active worksheets before deleting group' : 'Remove or archive Hostel group'}
+                    onClick={() => {
+                      setGroupPanelError('');
+                      setGroupPanelNotice('');
+                      setEditingGroup(null);
+                      setDeletingGroup({
+                        id: g.id,
+                        revision: g.revision,
+                        code: g.code,
+                        deviceCount: g.device_count || 0,
+                        reassignTo: '',
+                      });
+                    }}
+                    style={{
+                      padding: '0.3rem 0.55rem',
+                      background: g.has_active_worksheets ? '#141414' : '#241212',
+                      border: `1px solid ${g.has_active_worksheets ? '#262626' : '#4a2222'}`,
+                      color: g.has_active_worksheets ? '#555' : '#f87171',
+                      fontSize: '0.67rem',
+                      fontWeight: 700,
+                      borderRadius: '2px',
+                      cursor: g.has_active_worksheets ? 'not-allowed' : 'pointer',
+                    }}
+                  >
+                    DELETE
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       </HostelModal>
     </div>
