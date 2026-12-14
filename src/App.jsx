@@ -2,6 +2,7 @@ import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './utils/AuthContext';
 import { HostelAuthProvider } from './utils/HostelAuthContext';
+import { HostelRealtimeProvider } from './utils/HostelRealtimeContext';
 import HostelDashboardLayout from './components/HostelDashboardLayout';
 import HostelOverviewPage from './pages/hostel/HostelOverviewPage';
 import HostelSyncPage from './pages/hostel/HostelSyncPage';
@@ -117,7 +118,14 @@ function App() {
           </Route>
 
           {/* Protected Hostel Management Administrator Routes */}
-          <Route path="/hostel" element={<HostelDashboardLayout />}>
+          <Route
+            path="/hostel"
+            element={
+              <HostelRealtimeProvider>
+                <HostelDashboardLayout />
+              </HostelRealtimeProvider>
+            }
+          >
             <Route index element={<HostelOverviewPage />} />
             <Route path="sync" element={<HostelSyncPage />} />
             <Route path="quarantine" element={<HostelQuarantinePage />} />

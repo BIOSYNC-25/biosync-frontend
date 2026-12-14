@@ -70,7 +70,7 @@ export default function HostelDevicesPage() {
       const [devRes, regRes, wsRes, hgRes] = await Promise.all([
         hostelApi.get('/api/devices'),
         hostelApi.get('/api/devices/registry/status'),
-        hostelApi.get('/api/data/worksheets'),
+        hostelApi.get('/api/data/worksheets?active_only=true'),
         hostelApi.get('/api/data/hostels'),
       ]);
       setDevices(devRes.items || []);

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Play, RefreshCw, Save, StopCircle } from 'lucide-react';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useHostelRealtime } from '../../utils/HostelRealtimeContext';
 import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
 import {
   HostelAlert,
@@ -13,6 +14,7 @@ import {
 
 export default function HostelSyncPage() {
   const { hostelApi } = useHostelAuth();
+  const realtime = useHostelRealtime();
   const [trackedJobId, setTrackedJobId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -33,8 +35,8 @@ export default function HostelSyncPage() {
       const [cfg, devList, st, hist, failed] = await Promise.all([
         hostelApi.get('/api/dashboard/config'),
         hostelApi.get('/api/devices'),
-        hostelApi.get('/api/sync/status'),
-        hostelApi.get('/api/sync/history?limit=15&offset=0'),
+        hostelApi.get('/api/sync/status?compact=true'),
+        hostelApi.get('/api/sync/history?limit=15&offset=0&compact=true'),
         hostelApi.get('/api/sync/failed-devices'),
       ]);
       setConfig(cfg);
@@ -74,13 +76,22 @@ export default function HostelSyncPage() {
 
   useAdaptivePolling({
     fetcher: fetchTrackedSyncJob,
-    getIntervalMs: () => 3500,
+    getIntervalMs: () => (realtime?.connectionMode === 'SSE_LIVE' ? 15000 : 3500),
     enabled: Boolean(trackedJobId),
     runImmediately: false,
     pauseWhenHidden: true,
     baseBackoffMs: 10000,
     maxBackoffMs: 120000,
   });
+
+  useEffect(() => {
+    if (!trackedJobId || !realtime?.subscribe) return undefined;
+    return realtime.subscribe(['SDK_JOB_UPDATED'], ({ payload }) => {
+      if (!payload?.job_id || payload.job_id === trackedJobId) {
+        fetchTrackedSyncJob();
+      }
+    });
+  }, [trackedJobId, realtime, fetchTrackedSyncJob]);
 
   useEffect(() => {
     loadSyncState();

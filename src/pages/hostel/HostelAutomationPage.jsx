@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import HostelAutomationDeviceSelection from '../../components/HostelAutomationDeviceSelection';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useHostelRealtime } from '../../utils/HostelRealtimeContext';
 import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
 import { useHostelSyncMonitor } from '../../utils/useHostelSyncMonitor';
 
@@ -178,6 +179,7 @@ function getBadgeStyle(tone) {
 
 export default function HostelAutomationPage() {
   const { hostelApi } = useHostelAuth();
+  const realtime = useHostelRealtime();
 
   const [loading, setLoading] = useState(true);
   const [config, setConfig] = useState(null);
@@ -273,14 +275,29 @@ export default function HostelAutomationPage() {
     reschedule: rescheduleTelemetryPoll,
   } = useAdaptivePolling({
     fetcher: fetchAutomationStatus,
-    getIntervalMs: () =>
-      computeHostelAutomationPollIntervalMs(telemetryRef.current, configRef.current),
+    getIntervalMs: () => {
+      const tel = telemetryRef.current;
+      const st = String(tel?.state || '').toUpperCase();
+      const activeOrRecovering =
+        ACTIVE_STATES.has(st) || st === 'RECOVERY_WAIT' || Boolean(tel?.active_cycle);
+      if (realtime?.connectionMode === 'SSE_LIVE' && !activeOrRecovering) {
+        return null; // Idle status updates delivered via SSE AUTOMATION_UPDATED
+      }
+      return computeHostelAutomationPollIntervalMs(tel, configRef.current);
+    },
     enabled: bootstrapConfirmed,
     runImmediately: false,
     pauseWhenHidden: true,
     baseBackoffMs: 10000,
     maxBackoffMs: 120000,
   });
+
+  useEffect(() => {
+    if (!bootstrapConfirmed || !realtime?.subscribe) return undefined;
+    return realtime.subscribe(['AUTOMATION_UPDATED', 'SDK_JOB_UPDATED', 'REPORT_UPDATED'], () => {
+      refreshTelemetryNow();
+    });
+  }, [bootstrapConfirmed, realtime, refreshTelemetryNow]);
 
   const refreshTelemetryOnly = useCallback(async () => {
     try {
@@ -332,7 +349,7 @@ export default function HostelAutomationPage() {
     if (bootstrapConfirmed) {
       rescheduleTelemetryPoll();
     }
-  }, [bootstrapConfirmed, telemetry?.state, config?.revision, rescheduleTelemetryPoll]);
+  }, [bootstrapConfirmed, telemetry?.state, config?.revision, realtime?.connectionMode, rescheduleTelemetryPoll]);
 
   const scheduleDirty = useMemo(() => {
     if (!config) return false;

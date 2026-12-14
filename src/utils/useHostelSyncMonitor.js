@@ -1,108 +1,114 @@
-import { useCallback, useRef, useState } from 'react';
-import { useAdaptivePolling } from './useAdaptivePolling';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useHostelAuth } from './HostelAuthContext';
+import { useHostelRealtime } from './HostelRealtimeContext';
+
+const REVISION_CATEGORIES = [
+  'ROSTER_UPDATED',
+  'WORKBOOK_SYNC_COMPLETED',
+  'WORKBOOK_SYNC_FAILED',
+  'ATTENDANCE_UPDATED',
+  'DEVICE_REGISTRY_UPDATED',
+];
 
 /**
- * Lightweight, visibility-aware revision monitor using GET /api/data/sync/status (ETag-enabled).
- * Only triggers `onRevisionChanged` when `sync_revision` or `device_registry_revision` advances
- * after initial load, preventing unnecessary network payloads and avoiding unsaved form loss.
+ * Event-driven Hostel sync monitor backed by HostelRealtimeContext SSE stream.
+ *
+ * Replaces 3s/15s idle polling with zero idle HTTP requests while SSE is live,
+ * and exposes triggerSyncNow() + selective revision callbacks matching existing page contracts.
  */
 export function useHostelSyncMonitor({
-  hostelApi,
+  hostelApi: passedApi = null,
   enabled = true,
-  onRevisionChanged,
-  onDeviceRegistryChanged,
-  pauseWhenHidden = true,
-}) {
-  const [syncStatus, setSyncStatus] = useState(null);
-  const [syncingNow, setSyncingNow] = useState(false);
-
-  const lastSyncRevRef = useRef(null);
-  const lastDeviceRevRef = useRef(null);
-  const lastReportJobRef = useRef(null);
-  const lastSdkJobRef = useRef(null);
+  onRevisionChanged = null,
+  onDeviceRegistryChanged = null,
+} = {}) {
+  const { hostelApi: contextApi } = useHostelAuth();
+  const api = passedApi || contextApi;
+  const realtime = useHostelRealtime();
 
   const onRevisionChangedRef = useRef(onRevisionChanged);
-  const onDeviceRegistryChangedRef = useRef(onDeviceRegistryChanged);
+  const onDeviceChangedRef = useRef(onDeviceRegistryChanged);
   onRevisionChangedRef.current = onRevisionChanged;
-  onDeviceRegistryChangedRef.current = onDeviceRegistryChanged;
+  onDeviceChangedRef.current = onDeviceRegistryChanged;
 
-  const fetchSyncStatus = useCallback(
-    async ({ signal } = {}) => {
-      if (!hostelApi) return null;
-      const data = await hostelApi.get('/api/data/sync/status', { signal });
-      if (!data) return data;
-      setSyncStatus(data);
+  const [manualSyncing, setManualSyncing] = useState(false);
 
-      const nextSyncRev = Number(data.sync_revision ?? 0);
-      const nextDevRev = Number(data.device_registry_revision ?? 0);
-      const nextReport = data.module_revisions?.latest_report_job ?? null;
-      const nextSdk = data.module_revisions?.latest_sdk_job ?? null;
+  const syncStatus = realtime?.syncSnapshot || null;
+  const syncRevisionRef = useRef(syncStatus?.sync_revision ?? null);
+  syncRevisionRef.current = syncStatus?.sync_revision ?? null;
 
-      const prevSyncRev = lastSyncRevRef.current;
-      const prevDevRev = lastDeviceRevRef.current;
-      const prevReport = lastReportJobRef.current;
-      const prevSdk = lastSdkJobRef.current;
+  const syncConnectionState = realtime?.syncConnectionState || {
+    isStale: false,
+    consecutiveErrors: 0,
+    lastError: null,
+    lastSuccessAt: null,
+    nextRetryMs: null,
+  };
 
-      lastSyncRevRef.current = nextSyncRev;
-      lastDeviceRevRef.current = nextDevRev;
-      lastReportJobRef.current = nextReport;
-      lastSdkJobRef.current = nextSdk;
-
-      const syncChanged =
-        (prevSyncRev !== null && nextSyncRev !== prevSyncRev) ||
-        (prevReport !== null && nextReport !== prevReport) ||
-        (prevSdk !== null && nextSdk !== prevSdk);
-      const devChanged = prevDevRev !== null && nextDevRev !== prevDevRev;
-
-      if (syncChanged || devChanged) {
-        hostelApi.clearCache?.();
-        if (devChanged && onDeviceRegistryChangedRef.current) {
-          onDeviceRegistryChangedRef.current(data);
+  useEffect(() => {
+    if (!enabled || !realtime?.subscribe) return undefined;
+    return realtime.subscribe(REVISION_CATEGORIES, ({ category, payload }) => {
+      if (category === 'DEVICE_REGISTRY_UPDATED') {
+        if (typeof onDeviceChangedRef.current === 'function') {
+          onDeviceChangedRef.current(payload);
+        } else if (typeof onRevisionChangedRef.current === 'function') {
+          onRevisionChangedRef.current({
+            category,
+            sync_revision: payload?.sync_revision ?? syncRevisionRef.current,
+            device_registry_revision: payload?.device_registry_revision,
+            payload,
+          });
         }
-        if ((syncChanged || devChanged) && onRevisionChangedRef.current) {
-          onRevisionChangedRef.current(data);
-        }
+        return;
       }
-      return data;
+
+      if (category === 'WORKBOOK_SYNC_FAILED') {
+        return;
+      }
+
+      if (typeof onRevisionChangedRef.current === 'function') {
+        onRevisionChangedRef.current({
+          category,
+          sync_revision: payload?.sync_revision ?? syncRevisionRef.current,
+          device_registry_revision: payload?.device_registry_revision,
+          payload,
+        });
+      }
+    });
+  }, [enabled, realtime]);
+
+  const checkNow = useCallback(
+    async ({ force = true } = {}) => {
+      if (realtime?.refreshSyncSnapshot) {
+        return realtime.refreshSyncSnapshot({ force });
+      }
+      if (!api) return null;
+      return api.get('/api/data/sync/status', { bypassEtag: force });
     },
-    [hostelApi]
+    [realtime, api]
   );
 
-  const { connectionState, refreshNow } = useAdaptivePolling({
-    fetcher: fetchSyncStatus,
-    getIntervalMs: () => {
-      const wState = syncStatus?.watcher?.state;
-      const pending = Number(syncStatus?.pending_changes || 0);
-      if (wState === 'SYNCING' || wState === 'DEBOUNCING' || pending > 0) {
-        return 3000;
-      }
-      return 15000;
-    },
-    enabled: Boolean(enabled && hostelApi),
-    runImmediately: true,
-    pauseWhenHidden,
-    baseBackoffMs: 10000,
-    maxBackoffMs: 120000,
-  });
-
   const triggerSyncNow = useCallback(async () => {
-    if (!hostelApi || syncingNow) return null;
-    setSyncingNow(true);
+    if (!api) return null;
+    setManualSyncing(true);
     try {
-      const res = await hostelApi.post('/api/data/sync/now', {});
-      hostelApi.clearCache?.();
-      await refreshNow();
+      const res = await api.post('/api/data/sync/now', {});
+      await checkNow({ force: true });
       return res;
     } finally {
-      setSyncingNow(false);
+      setManualSyncing(false);
     }
-  }, [hostelApi, syncingNow, refreshNow]);
+  }, [api, checkNow]);
+
+  const syncingNow =
+    manualSyncing || String(syncStatus?.sync_status || '').toUpperCase() === 'SYNCING';
 
   return {
     syncStatus,
     syncingNow,
     triggerSyncNow,
-    refreshSyncStatus: refreshNow,
-    connectionState,
+    connectionMode: realtime?.connectionMode || 'CONNECTING',
+    connectionState: syncConnectionState,
+    checkNow,
   };
 }

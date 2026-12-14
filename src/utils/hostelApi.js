@@ -219,6 +219,51 @@ export function createHostelApiClient({
     }
   };
 
+  const invalidatePrefixes = (prefixesInput) => {
+    const prefixes = Array.from(prefixesInput || []).filter(Boolean);
+    if (prefixes.length === 0) return;
+    cacheEpoch += 1;
+    for (const key of Array.from(etagCache.keys())) {
+      const ep = key.split('||')[1] || '';
+      for (const prefix of prefixes) {
+        if (ep.startsWith(prefix)) {
+          etagCache.delete(key);
+          break;
+        }
+      }
+    }
+    for (const key of Array.from(inFlightGets.keys())) {
+      const ep = key.split('||')[1] || '';
+      for (const prefix of prefixes) {
+        if (ep.startsWith(prefix)) {
+          inFlightGets.delete(key);
+          break;
+        }
+      }
+    }
+  };
+
+  const CATEGORY_PREFIX_MAP = {
+    ROSTER_UPDATED: ['/api/data', '/api/dashboard', '/api/automation/device-scope', '/api/reports'],
+    WORKBOOK_SYNC_STARTED: ['/api/data/sync/status'],
+    WORKBOOK_SYNC_COMPLETED: ['/api/data/sync/status', '/api/data/overview', '/api/dashboard', '/api/reports/overview'],
+    WORKBOOK_SYNC_FAILED: ['/api/data/sync/status'],
+    ATTENDANCE_UPDATED: ['/api/data/overview', '/api/data/residents', '/api/data/worksheets', '/api/dashboard', '/api/reports'],
+    DEVICE_REGISTRY_UPDATED: ['/api/devices', '/api/dashboard', '/api/automation', '/api/sync/status'],
+    SDK_JOB_UPDATED: ['/api/sync', '/api/dashboard', '/api/automation/status'],
+    REPORT_UPDATED: ['/api/reports', '/api/automation/status'],
+    AUTOMATION_UPDATED: ['/api/automation', '/api/dashboard/overview'],
+  };
+
+  const invalidateCategories = (categories) => {
+    const prefixes = new Set();
+    for (const cat of categories || []) {
+      const list = CATEGORY_PREFIX_MAP[String(cat || '').toUpperCase()] || [];
+      for (const p of list) prefixes.add(p);
+    }
+    invalidatePrefixes(prefixes);
+  };
+
   const clearCache = () => {
     cacheEpoch += 1;
     sessionEpoch += 1;
@@ -563,6 +608,51 @@ export function createHostelApiClient({
     get: (endpoint, options = {}) => request(endpoint, { ...options, method: 'GET' }),
     clearCache,
     invalidateCache: invalidateRelatedCache,
+    invalidateCategories,
+    openEventStream: async ({ lastEventId = null, signal } = {}) => {
+      const baseUrl = getHostelBaseUrl();
+      const token = typeof getToken === 'function' ? getToken() : null;
+      if (!token) {
+        throw new HostelApiError({
+          message: 'Hostel authentication session is not active.',
+          status: 401,
+          errorCode: 'AUTHENTICATION_FAILED',
+          endpoint: '/api/events/stream',
+        });
+      }
+      const headers = {
+        Accept: 'text/event-stream',
+        Authorization: `Bearer ${token}`,
+        'ngrok-skip-browser-warning': 'true',
+        ...(lastEventId !== null && lastEventId !== undefined ? { 'Last-Event-ID': String(lastEventId) } : {}),
+      };
+      const response = await fetch(`${baseUrl}/api/events/stream`, {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+        signal,
+      });
+      if (response.status === 401 && typeof onUnauthorized === 'function') {
+        clearCache();
+        onUnauthorized(
+          new HostelApiError({
+            message: 'Hostel session expired or revoked.',
+            status: 401,
+            errorCode: 'AUTHENTICATION_FAILED',
+            endpoint: '/api/events/stream',
+          })
+        );
+      }
+      if (!response.ok) {
+        throw new HostelApiError({
+          message: `Event stream connection failed (${response.status}).`,
+          status: response.status,
+          errorCode: response.status === 401 ? 'AUTHENTICATION_FAILED' : 'SSE_CONNECTION_ERROR',
+          endpoint: '/api/events/stream',
+        });
+      }
+      return response;
+    },
     post: (endpoint, data, options = {}) =>
       request(endpoint, {
         ...options,

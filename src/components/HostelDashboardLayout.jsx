@@ -3,6 +3,7 @@ import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import { AlertTriangle, Menu, RefreshCw, Shield, User } from 'lucide-react';
 import HostelSidebar, { HOSTEL_NAV_ITEMS } from './HostelSidebar';
 import { useHostelAuth } from '../utils/HostelAuthContext';
+import HostelRealtimeStatusBadge from './HostelRealtimeStatusBadge';
 import { HostelBadge } from './HostelShared';
 
 class HostelRouteErrorBoundary extends Component {
@@ -162,6 +163,7 @@ export default function HostelDashboardLayout() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <HostelRealtimeStatusBadge />
             <HostelBadge tone={reauthLeft > 0 ? 'info' : 'warning'}>
               <Shield size={12} />
               {reauthLeft > 0 ? `Recent Auth: ${Math.ceil(reauthLeft / 60)}m` : 'Re-auth Required for Apply'}

@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useHostelRealtime } from '../../utils/HostelRealtimeContext';
 import { HostelLoading, HostelModal } from '../../components/HostelShared';
 import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
 import { useHostelSyncMonitor } from '../../utils/useHostelSyncMonitor';
@@ -120,7 +121,7 @@ export default function HostelOverviewPage() {
       setRefreshingStatus(true);
       try {
         const [ov, cfg, devResp, st] = await Promise.all([
-          hostelApi.get('/api/dashboard/overview'),
+          hostelApi.get('/api/dashboard/overview?compact=true'),
           hostelApi.get('/api/dashboard/config'),
           hostelApi.get('/api/devices'),
           hostelApi.get('/api/sync/status'),
@@ -159,7 +160,7 @@ export default function HostelOverviewPage() {
   const pollActiveJobOnce = useCallback(
     async ({ signal } = {}) => {
       if (!trackedJobId) return null;
-      const job = await hostelApi.get(`/api/sync/status/${encodeURIComponent(trackedJobId)}`, { signal });
+      const job = await hostelApi.get(`/api/sync/status/${encodeURIComponent(trackedJobId)}?compact=true`, { signal });
       if (!mountedRef.current || !job) return job;
       setSyncStatus((prev) => ({
         ...(prev || {}),
@@ -194,15 +195,26 @@ export default function HostelOverviewPage() {
     [hostelApi, loadAll, trackedJobId]
   );
 
+  const realtime = useHostelRealtime();
+
   const { connectionState: sdkPollConnection } = useAdaptivePolling({
     fetcher: pollActiveJobOnce,
-    getIntervalMs: () => 3500,
+    getIntervalMs: () => (realtime?.connectionMode === 'SSE_LIVE' ? 15000 : 3500),
     enabled: Boolean(trackedJobId),
     runImmediately: false,
     pauseWhenHidden: true,
     baseBackoffMs: 10000,
     maxBackoffMs: 120000,
   });
+
+  useEffect(() => {
+    if (!trackedJobId || !realtime?.subscribe) return undefined;
+    return realtime.subscribe(['SDK_JOB_UPDATED'], ({ payload }) => {
+      if (!payload?.job_id || payload.job_id === trackedJobId) {
+        pollActiveJobOnce();
+      }
+    });
+  }, [trackedJobId, realtime, pollActiveJobOnce]);
 
   useHostelSyncMonitor({
     hostelApi,

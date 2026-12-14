@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FileSpreadsheet, Layers, RefreshCw, Server } from 'lucide-react';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
+import { useHostelRealtime } from '../../utils/HostelRealtimeContext';
 import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
 
 function formatIstTimestamp(isoStr) {
@@ -26,6 +27,7 @@ function formatIstTimestamp(isoStr) {
 
 export default function HostelCombinePage() {
   const { hostelApi } = useHostelAuth();
+  const realtime = useHostelRealtime();
   const [running, setRunning] = useState(false);
   const [trackedJobId, setTrackedJobId] = useState(null);
   const [status, setStatus] = useState({
@@ -139,13 +141,22 @@ export default function HostelCombinePage() {
 
   const { connectionState: combinePollConnection } = useAdaptivePolling({
     fetcher: pollCombineJob,
-    getIntervalMs: () => 5000,
+    getIntervalMs: () => (realtime?.connectionMode === 'SSE_LIVE' ? 15000 : 5000),
     enabled: Boolean(trackedJobId),
     runImmediately: false,
     pauseWhenHidden: true,
     baseBackoffMs: 10000,
     maxBackoffMs: 120000,
   });
+
+  useEffect(() => {
+    if (!trackedJobId || !realtime?.subscribe) return undefined;
+    return realtime.subscribe(['REPORT_UPDATED'], ({ payload }) => {
+      if (!payload?.job_id || payload.job_id === trackedJobId) {
+        pollCombineJob();
+      }
+    });
+  }, [trackedJobId, realtime, pollCombineJob]);
 
   const handleRunCombine = async () => {
     if (running || trackedJobId) return;
