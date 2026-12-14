@@ -391,55 +391,120 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
         </div>
 
         <div
+          data-testid="daily-prep-and-archive-grid"
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(185px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))',
             gap: '0.75rem',
           }}
         >
           <div>
             <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
-              PREPARATION SCHEDULE ({dailyPrep.lead_minutes ?? 10}M BEFORE FIRST RUN)
+              NEXT DAILY PREPARATION ({dailyPrep.lead_minutes ?? 10}M LEAD)
             </div>
-            <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#e5e7eb', marginTop: '0.2rem' }}>
-              {dailyPrep.scheduled_for ? formatIst(dailyPrep.scheduled_for) : formatIst(dailyPrep.next_preparation_at)}
+            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#e5e7eb', marginTop: '0.2rem' }}>
+              {formatIst(dailyPrep.next_preparation_at || dailyPrep.scheduled_for)}
             </div>
           </div>
           <div>
             <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
-              PRE-CLEARANCE ARCHIVE / SNAPSHOT
+              PREPARATION STATUS
+            </div>
+            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#fff', marginTop: '0.2rem' }}>
+              {dailyPrep.stage || 'PREPARATION_PENDING'}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              LAST SUCCESSFUL CLEARANCE
+            </div>
+            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#d1d5db', marginTop: '0.2rem' }}>
+              {formatIst(dailyPrep.last_successful_clearance_at || dailyPrep.executed_at)}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              ACTIVE WORKBOOK DATE
+            </div>
+            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#fff', marginTop: '0.2rem' }}>
+              {dailyPrep.active_workbook_date || safeStatus.current_work_date || '—'}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              PREVIOUS ATTENDANCE BACKUP
             </div>
             <div
               style={{
-                fontSize: '0.72rem',
+                fontSize: '0.7rem',
                 fontFamily: 'monospace',
                 color: '#d1d5db',
                 marginTop: '0.2rem',
                 wordBreak: 'break-all',
               }}
             >
-              {dailyPrep.pre_clearance_archive_path ||
-                dailyPrep.pre_clearance_backup_path ||
-                dailyPrep.latest_monthly_archive_path ||
-                'No backup archived yet'}
+              {dailyPrep.pre_clearance_backup_path ||
+                dailyPrep.pre_clearance_archive_path ||
+                'No pre-clearance backup yet'}
             </div>
           </div>
           <div>
             <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
-              CLEARANCE SUMMARY
+              BACKUP VERIFICATION STATUS
+            </div>
+            <div
+              style={{
+                fontSize: '0.74rem',
+                fontFamily: 'monospace',
+                color: dailyPrep.backup_verified ? '#4ade80' : dailyPrep.stage === 'BACKUP_FAILED' ? '#f87171' : '#fbbf24',
+                marginTop: '0.2rem',
+              }}
+            >
+              {dailyPrep.backup_verification_status || (dailyPrep.backup_verified ? 'VERIFIED' : 'PENDING')}
+              {dailyPrep.cleared_rows_count ? ` · ${dailyPrep.cleared_rows_count} cleared` : ''}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              LATEST DAILY EXCEL ARCHIVE
+            </div>
+            <div
+              style={{
+                fontSize: '0.7rem',
+                fontFamily: 'monospace',
+                color: '#d1d5db',
+                marginTop: '0.2rem',
+                wordBreak: 'break-all',
+              }}
+            >
+              {dailyPrep.latest_monthly_archive_path || 'No monthly archive yet'}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              ARCHIVE LAST UPDATED
             </div>
             <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#d1d5db', marginTop: '0.2rem' }}>
-              {dailyPrep.executed_at
-                ? `${dailyPrep.cleared_rows_count ?? 0} row(s) cleared · Prev P:${dailyPrep.previous_present_count ?? 0}/A:${dailyPrep.previous_not_present_count ?? 0}`
-                : 'Awaiting preparation execution'}
+              {formatIst(dailyPrep.archive_last_updated)}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              PENDING RECOVERY STAGE
+            </div>
+            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: dailyPrep.pending_recovery_stage ? '#fbbf24' : '#9ca3af', marginTop: '0.2rem' }}>
+              {dailyPrep.pending_recovery_stage || 'NONE'}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              LAST PREPARATION OR BACKUP ERROR
+            </div>
+            <div style={{ fontSize: '0.72rem', fontFamily: 'monospace', color: dailyPrep.error_summary ? '#fca5a5' : '#9ca3af', marginTop: '0.2rem' }}>
+              {dailyPrep.error_summary || 'None'}
             </div>
           </div>
         </div>
-        {dailyPrep.error_summary && (
-          <div style={{ fontSize: '0.74rem', color: '#fca5a5', fontFamily: 'monospace' }}>
-            Preparation Error: {dailyPrep.error_summary}
-          </div>
-        )}
       </div>
 
       {/* Three Academic-style Segmented Views */}
