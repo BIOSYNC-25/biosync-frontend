@@ -253,11 +253,28 @@ export default function HoiDashboardLayout() {
               )}
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.72rem', color: '#aaa', padding: '0.25rem 0.5rem', background: '#111', border: '1px solid #242424', borderRadius: '4px' }}>
+            <button
+              type="button"
+              onClick={() => navigate('/hoi/settings')}
+              title="Open HOI Profile & Settings"
+              aria-label="Open HOI Profile and Settings"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0.4rem',
+                fontSize: '0.72rem',
+                color: '#d4d4d4',
+                padding: '0.28rem 0.58rem',
+                background: '#111',
+                border: '1px solid #2b2b2b',
+                borderRadius: '4px',
+                cursor: 'pointer',
+              }}
+            >
               <User size={13} />
-              <span>{user?.designation || 'HOI'}</span>
+              <span>{user?.display_name || user?.designation || 'HOI'}</span>
               <ShieldCheck size={13} style={{ color: '#4ade80' }} />
-            </div>
+            </button>
 
             <button
               type="button"

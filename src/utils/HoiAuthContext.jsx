@@ -37,6 +37,7 @@ export const HoiAuthProvider = ({ children }) => {
     startDate: '',
     endDate: '',
   });
+  const [preferences, setPreferences] = useState(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
   const clearSession = useCallback((notice = null) => {
@@ -44,6 +45,7 @@ export const HoiAuthProvider = ({ children }) => {
     hostelTokenRef.current = null;
     refreshTokenRef.current = null;
     setAcademicConnection('disconnected');
+    setPreferences(null);
     setSessionState({
       isAuthenticated: false,
       user: null,
@@ -134,6 +136,18 @@ export const HoiAuthProvider = ({ children }) => {
         throw new Error('HOI profile verification failed.');
       }
 
+      let loadedPrefs = null;
+      try {
+        const prefResp = await academicApi.get('/api/hoi/v1/preferences', { bypassEtag: true });
+        loadedPrefs = prefResp?.preferences || null;
+        if (loadedPrefs?.default_date_range && loadedPrefs.default_date_range !== 'custom') {
+          setDateRange((prev) => ({ ...prev, preset: loadedPrefs.default_date_range }));
+        }
+      } catch {
+        // Non-blocking preference initialization
+      }
+
+      setPreferences(loadedPrefs);
       setAcademicConnection('connected');
       setSessionState({
         isAuthenticated: true,
@@ -143,7 +157,34 @@ export const HoiAuthProvider = ({ children }) => {
         sessionNotice: null,
         lastVerifiedSyncIst: new Date().toISOString(),
       });
-      return meResp.user;
+      return {
+        ...meResp.user,
+        default_landing_page: loadedPrefs?.default_landing_page || '/hoi',
+      };
+    },
+    [academicApi, hostelApi, clearSession]
+  );
+
+  const updateUserInSession = useCallback((updatedProfile) => {
+    if (!updatedProfile) return;
+    setSessionState((prev) => ({
+      ...prev,
+      user: prev.user ? { ...prev.user, ...updatedProfile } : updatedProfile,
+    }));
+  }, []);
+
+  const updatePreferencesInSession = useCallback((updatedPrefs) => {
+    setPreferences(updatedPrefs || null);
+    if (updatedPrefs?.default_date_range && updatedPrefs.default_date_range !== 'custom') {
+      setDateRange((prev) => ({ ...prev, preset: updatedPrefs.default_date_range }));
+    }
+  }, []);
+
+  const forceRelogin = useCallback(
+    (notice) => {
+      academicApi.clearCache();
+      hostelApi.clearCache();
+      clearSession(notice || 'Credentials updated. Sign in again to continue.');
     },
     [academicApi, hostelApi, clearSession]
   );
@@ -200,6 +241,10 @@ export const HoiAuthProvider = ({ children }) => {
       hostelApi,
       dateRange,
       setDateRange,
+      preferences,
+      updateUserInSession,
+      updatePreferencesInSession,
+      forceRelogin,
       refreshNonce,
       triggerGlobalRefresh,
       markSyncTimestamp,
@@ -214,6 +259,10 @@ export const HoiAuthProvider = ({ children }) => {
       academicApi,
       hostelApi,
       dateRange,
+      preferences,
+      updateUserInSession,
+      updatePreferencesInSession,
+      forceRelogin,
       refreshNonce,
       triggerGlobalRefresh,
       markSyncTimestamp,

@@ -17,17 +17,20 @@ const etagCache = new Map();
 const inFlightGets = new Map();
 let globalCacheEpoch = 0;
 let sessionEpoch = 0;
+let portalAccessToken = null;
+let onUnauthorizedCallback = null;
 
 const getAuthScopeKey = () => {
+  const tokenSuffix = portalAccessToken ? portalAccessToken.slice(-16) : 'anon';
   if (typeof window === 'undefined' || !window.localStorage) {
-    return 'ssr';
+    return `ssr|${tokenSuffix}`;
   }
   const auth = window.localStorage.getItem('biosync_auth') || '';
   const role = window.localStorage.getItem('biosync_role') || '';
   const adminUser = window.localStorage.getItem('biosync_admin_user') || '';
   const deptUser = window.localStorage.getItem('biosync_department_user') || '';
   const parentUser = window.localStorage.getItem('biosync_parent_user') || '';
-  return `${auth}|${role}|${adminUser}|${deptUser}|${parentUser}`;
+  return `${auth}|${role}|${adminUser}|${deptUser}|${parentUser}|${tokenSuffix}`;
 };
 
 const normalizeHeadersFingerprint = (headers) => {
@@ -208,6 +211,13 @@ const executeFetch = async (url, endpoint, fetchOptions, headers, resourceKey, o
   }
 
   if (!response.ok) {
+    if (response.status === 401 && !String(endpoint || '').endsWith('/login')) {
+      try {
+        onUnauthorizedCallback?.(endpoint);
+      } catch {
+        // Ignore callback failures
+      }
+    }
     const errorData = await response.json().catch(() => ({}));
     const detailObj =
       errorData && typeof errorData.detail === 'object' && errorData.detail !== null
@@ -256,6 +266,20 @@ let consumerCounter = 0;
 export const api = {
   getBaseUrl,
 
+  setPortalToken: (token) => {
+    portalAccessToken = token || null;
+    globalCacheEpoch += 1;
+    sessionEpoch += 1;
+    etagCache.clear();
+    inFlightGets.clear();
+  },
+
+  getPortalToken: () => portalAccessToken,
+
+  setOnUnauthorized: (cb) => {
+    onUnauthorizedCallback = typeof cb === 'function' ? cb : null;
+  },
+
   clearCache: () => {
     globalCacheEpoch += 1;
     sessionEpoch += 1;
@@ -278,19 +302,21 @@ export const api = {
     const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
     const hasBody = options.body !== undefined;
 
-    const headers = {
-      'ngrok-skip-browser-warning': 'true',
-      ...(hasBody && !isFormData ? { 'Content-Type': 'application/json' } : {}),
-      ...options.headers,
-    };
-
     const {
       signal: callerSignal,
       dedupe = true,
       bypassEtag = false,
       returnMeta = false,
+      skipAuth = false,
       ...restOptions
     } = options;
+
+    const headers = {
+      'ngrok-skip-browser-warning': 'true',
+      ...(hasBody && !isFormData ? { 'Content-Type': 'application/json' } : {}),
+      ...(!skipAuth && portalAccessToken ? { Authorization: `Bearer ${portalAccessToken}` } : {}),
+      ...options.headers,
+    };
 
     const resourceKey = buildResourceKey(baseUrl, endpoint, headers);
 

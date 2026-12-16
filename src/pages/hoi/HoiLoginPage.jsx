@@ -22,10 +22,12 @@ export default function HoiLoginPage() {
     setError('');
     setLoading(true);
     try {
-      await login(username, password);
+      const loggedIn = await login(username, password);
       setPassword('');
       const dest = location.state?.from?.pathname;
-      navigate(dest && dest.startsWith('/hoi') ? dest : '/hoi', { replace: true });
+      const prefDest = loggedIn?.default_landing_page;
+      const safePref = prefDest && prefDest.startsWith('/hoi') ? prefDest : '/hoi';
+      navigate(dest && dest.startsWith('/hoi') ? dest : safePref, { replace: true });
     } catch (err) {
       setPassword('');
       setError(err?.message || 'HOI authentication failed.');
@@ -97,21 +99,25 @@ export default function HoiLoginPage() {
           </p>
         </div>
 
-        {(error || sessionNotice) && (
-          <div
-            role="alert"
-            style={{
-              padding: '0.75rem',
-              background: '#2a0000',
-              borderLeft: '3px solid #f87171',
-              color: '#fecaca',
-              fontSize: '0.76rem',
-              fontWeight: 600,
-            }}
-          >
-            {error || sessionNotice}
-          </div>
-        )}
+        {(error || sessionNotice) && (() => {
+          const isError = Boolean(error);
+          const isPositiveNotice = !isError && /updated|changed|signed out|revoked/i.test(String(sessionNotice || ''));
+          return (
+            <div
+              role="alert"
+              style={{
+                padding: '0.75rem',
+                background: isPositiveNotice ? '#082012' : '#2a0000',
+                borderLeft: `3px solid ${isPositiveNotice ? '#4ade80' : '#f87171'}`,
+                color: isPositiveNotice ? '#bbf7d0' : '#fecaca',
+                fontSize: '0.76rem',
+                fontWeight: 600,
+              }}
+            >
+              {error || sessionNotice}
+            </div>
+          );
+        })()}
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
           <div>

@@ -155,7 +155,19 @@ export function createHoiAcademicApiClient({ getToken, refreshSession, onSession
         etagCache.set(cacheKey, { etag, data: payload });
       }
       if (method !== 'GET') {
-        invalidatePrefixes(['/api/hoi/v1/alerts', '/api/hoi/v1/observations', '/api/hoi/v1/calendar', '/api/hoi/v1/preferences', '/api/hoi/v1/identity-mappings', '/api/hoi/v1/reports', '/api/hoi/v1/overview', '/api/hoi/v1/audit-logs']);
+        invalidatePrefixes([
+          '/api/hoi/v1/alerts',
+          '/api/hoi/v1/observations',
+          '/api/hoi/v1/calendar',
+          '/api/hoi/v1/preferences',
+          '/api/hoi/v1/profile',
+          '/api/hoi/v1/auth/sessions',
+          '/api/hoi/v1/auth/me',
+          '/api/hoi/v1/identity-mappings',
+          '/api/hoi/v1/reports',
+          '/api/hoi/v1/overview',
+          '/api/hoi/v1/audit-logs',
+        ]);
       }
       return { data: payload, status: res.status, etag, fromCache: false };
     } finally {
