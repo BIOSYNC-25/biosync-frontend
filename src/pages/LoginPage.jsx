@@ -47,72 +47,41 @@ export default function LoginPage() {
 
     try {
       if (role === 'admin') {
-        const response = await api.post('/admin/login', { username, password });
-        login(role);
+        const response = await api.post('/admin/login', { username, password }, { skipAuth: true });
+        if (!response?.access_token) {
+          throw new Error('Missing portal authorization token.');
+        }
+        setPassword('');
+        login(role, response.access_token);
         navigate('/');
       } else if (role === 'department') {
-        const response = await api.post('/department/login', { username, password });
-        
-        // Store the returned department user data
+        const response = await api.post('/department/login', { username, password }, { skipAuth: true });
+        if (!response?.access_token) {
+          throw new Error('Missing department authorization token.');
+        }
         localStorage.setItem('biosync_department_user', JSON.stringify({
           role: response?.role || 'department',
           department: response?.department || '',
           display_name: response?.display_name || '',
-          username: username
+          username,
         }));
-        
-        login(role);
+        setPassword('');
+        login(role, response.access_token);
         navigate('/department/dashboard');
       } else if (role === 'parent') {
-        const endpoint = '/parent/login';
-        try {
-          await api.post(endpoint, { username, password });
-          login(role);
-          navigate('/parent/dashboard');
-        } catch (innerErr) {
-          if (username === 'PARENTS' && password === '12345') {
-             login(role);
-             navigate('/parent/dashboard');
-          } else {
-             throw innerErr;
-          }
+        const response = await api.post('/parent/login', { username, password }, { skipAuth: true });
+        if (!response?.access_token) {
+          throw new Error('Missing parental authorization token.');
         }
+        setPassword('');
+        login(role, response.access_token);
+        navigate('/parent/dashboard');
       } else {
-        // Fallback for any other user role
-        const endpoint = '/user/login';
-        await api.post(endpoint, { username, password });
-        login(role);
-        navigate('/user');
+        throw new Error('Unsupported terminal role.');
       }
     } catch (err) {
-      setError(err.message || 'Invalid username or password');
-      
-      if (err.message.includes('fetch') || err.message.includes('Failed to fetch') || err.message.includes('API error') || err.message.includes('404')) {
-        console.warn('Backend unreachable or error. Checking demo login.');
-        if (role === 'parent' && username === 'PARENTS' && password === '12345') {
-           login(role);
-           navigate('/parent/dashboard');
-        } else if (username === 'admin' && password === 'admin') {
-          if (role === 'admin') {
-            login(role);
-            navigate('/');
-          } else if (role === 'department') {
-            localStorage.setItem('biosync_department_user', JSON.stringify({
-              role: 'department',
-              department: 'DEMO',
-              display_name: 'Demo Department',
-              username: 'admin'
-            }));
-            login(role);
-            navigate('/department/dashboard');
-          } else {
-            login(role);
-            navigate('/user');
-          }
-        } else {
-          setError('Backend offline or invalid credentials.');
-        }
-      }
+      setPassword('');
+      setError(err?.message || 'Invalid username or password');
     } finally {
       setLoading(false);
     }

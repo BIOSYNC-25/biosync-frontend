@@ -1,42 +1,66 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 
 const AuthContext = createContext(null);
 
 export const AuthProvider = ({ children }) => {
-  const [isAuthenticated, setIsAuthenticated] = useState(
-    localStorage.getItem('biosync_auth') === 'true'
-  );
-  
-  const [userRole, setUserRole] = useState(
-    localStorage.getItem('biosync_role') || null
-  );
+  const tokenRef = useRef(null);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [userRole, setUserRole] = useState(null);
 
-  const login = (role) => {
-    api.clearCache();
-    setIsAuthenticated(true);
-    setUserRole(role);
-    localStorage.setItem('biosync_auth', 'true');
-    localStorage.setItem('biosync_role', role);
-  };
-
-  const logout = () => {
+  const clearClientSession = useCallback(() => {
+    tokenRef.current = null;
+    api.setPortalToken(null);
     api.clearCache();
     setIsAuthenticated(false);
     setUserRole(null);
-    localStorage.removeItem('biosync_auth');
-    localStorage.removeItem('biosync_role');
-    localStorage.removeItem('biosync_department_user');
-    localStorage.removeItem('biosync_parent_user');
-    localStorage.removeItem('biosync_admin_user');
-    // Clear any other potential stale keys
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key && key.startsWith('biosync_') && key !== 'biosync_theme') {
-        localStorage.removeItem(key);
+    try {
+      const toRemove = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('biosync_') && key !== 'biosync_theme') {
+          toRemove.push(key);
+        }
+      }
+      toRemove.forEach((k) => localStorage.removeItem(k));
+    } catch {
+      // Ignore storage cleanup errors
+    }
+  }, []);
+
+  useEffect(() => {
+    clearClientSession();
+    api.setOnUnauthorized(() => {
+      clearClientSession();
+    });
+    return () => api.setOnUnauthorized(null);
+  }, [clearClientSession]);
+
+  const login = useCallback((role, token = null) => {
+    if (!token || typeof token !== 'string') {
+      throw new Error('Verified portal access token required.');
+    }
+    tokenRef.current = token;
+    api.setPortalToken(token);
+    api.clearCache();
+    setIsAuthenticated(true);
+    setUserRole(role);
+  }, []);
+
+  const logout = useCallback(async () => {
+    const activeToken = tokenRef.current;
+    if (activeToken) {
+      try {
+        await api.post('/auth/logout', undefined, {
+          headers: { Authorization: `Bearer ${activeToken}` },
+          skipAuth: true,
+        });
+      } catch {
+        // Proceed with local session teardown even if backend is unreachable
       }
     }
-  };
+    clearClientSession();
+  }, [clearClientSession]);
 
   return (
     <AuthContext.Provider value={{ isAuthenticated, userRole, login, logout }}>
