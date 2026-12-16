@@ -204,6 +204,16 @@ export default function HoiDeviceIntelligencePage() {
             <tbody>
               {filtered.map((d) => {
                 const sm = deviceStateMeta(d.connectivity_state);
+                const rawFail = d.failure_reason;
+                const failText =
+                  rawFail && typeof rawFail === 'object'
+                    ? rawFail.reason || rawFail.failure_category || rawFail.status || JSON.stringify(rawFail)
+                    : rawFail;
+                const rawOutcome = d.sdk_outcome;
+                const outcomeText =
+                  rawOutcome && typeof rawOutcome === 'object'
+                    ? rawOutcome.status || rawOutcome.reason || JSON.stringify(rawOutcome)
+                    : rawOutcome;
                 return (
                   <tr key={d.device_id} style={{ cursor: 'pointer' }} onClick={() => inspectDevice(d.device_id)}>
                     <td><strong style={{ color: '#60a5fa' }}>{d.device_name}</strong></td>
@@ -211,9 +221,9 @@ export default function HoiDeviceIntelligencePage() {
                     <td>{(d.mapped_sheets || []).join(', ') || '—'}</td>
                     <td>{d.mapped_student_population}</td>
                     <td><HoiBadge label={sm.label} color={sm.color} bg={sm.bg} border={sm.border} /></td>
-                    <td>{d.sdk_outcome}</td>
+                    <td>{outcomeText || '—'}</td>
                     <td>{formatIstTimestamp(d.last_successful_retrieval)}</td>
-                    <td>{d.failure_reason || '—'}</td>
+                    <td>{failText || '—'}</td>
                   </tr>
                 );
               })}
