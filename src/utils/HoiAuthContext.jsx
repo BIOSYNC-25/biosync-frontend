@@ -1,6 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createHoiAcademicApiClient, getAcademicHoiBaseUrl } from './hoiAcademicApi';
-import { createHoiHostelApiClient, isHostelHoiFeatureEnabled } from './hoiHostelApi';
+import {
+  createHoiHostelApiClient,
+  getHostelHoiBaseUrl,
+  isHostelHoiFeatureEnabled,
+} from './hoiHostelApi';
 
 /**
  * Memory-only HOI Single Sign-On Context.
@@ -8,7 +12,8 @@ import { createHoiHostelApiClient, isHostelHoiFeatureEnabled } from './hoiHostel
  * Security invariants:
  * - Never stores access or refresh tokens in localStorage or sessionStorage.
  * - Holds audience-scoped `academic_token` and `hostel_token` strictly in refs.
- * - Supports silent single-flight token refresh and cross-backend logout revocation.
+ * - Supports silent single-flight token refresh and cross-backend logout/revocation propagation.
+ * - Maintains independent Academic (:8000) and Hostel (:8001) live SSE + ETag synchronization.
  */
 const HoiAuthContext = createContext(null);
 
@@ -17,13 +22,24 @@ export const HoiAuthProvider = ({ children }) => {
   const hostelTokenRef = useRef(null);
   const refreshTokenRef = useRef(null);
   const refreshPromiseRef = useRef(null);
+
   const syncBaselineRef = useRef({
     attendanceRev: null,
     telemetryRev: null,
     archiveRev: null,
     dateIst: null,
   });
+  const hostelSyncBaselineRef = useRef({
+    attendanceRev: null,
+    telemetryRev: null,
+    archiveRev: null,
+    reportRev: null,
+    dateIst: null,
+  });
+
   const updateBannerTimerRef = useRef(null);
+  const hostelBannerTimerRef = useRef(null);
+  const broadcastRef = useRef(null);
 
   const [sessionState, setSessionState] = useState({
     isAuthenticated: false,
@@ -32,11 +48,12 @@ export const HoiAuthProvider = ({ children }) => {
     sessionExpiresAtUtc: null,
     sessionNotice: null,
     lastVerifiedSyncIst: null,
+    lastHostelSyncIst: null,
   });
 
   const [academicConnection, setAcademicConnection] = useState('disconnected'); // connected | stale | offline | disconnected
-  const [hostelConnection] = useState(
-    isHostelHoiFeatureEnabled() ? 'connected' : 'pending_integration'
+  const [hostelConnection, setHostelConnection] = useState(
+    isHostelHoiFeatureEnabled() ? 'disconnected' : 'pending_integration'
   );
 
   const [dateRange, setDateRange] = useState({
@@ -48,8 +65,17 @@ export const HoiAuthProvider = ({ children }) => {
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [attendanceSyncNonce, setAttendanceSyncNonce] = useState(0);
   const [deviceSyncNonce, setDeviceSyncNonce] = useState(0);
+  const [hostelAttendanceSyncNonce, setHostelAttendanceSyncNonce] = useState(0);
+  const [hostelDeviceSyncNonce, setHostelDeviceSyncNonce] = useState(0);
+
   const [liveSyncState, setLiveSyncState] = useState({
     mode: 'idle',
+    isUpdating: false,
+    updatesCount: 0,
+    lastRevision: null,
+  });
+  const [hostelLiveSyncState, setHostelLiveSyncState] = useState({
+    mode: isHostelHoiFeatureEnabled() ? 'idle' : 'pending_integration',
     isUpdating: false,
     updatesCount: 0,
     lastRevision: null,
@@ -60,13 +86,25 @@ export const HoiAuthProvider = ({ children }) => {
     hostelTokenRef.current = null;
     refreshTokenRef.current = null;
     syncBaselineRef.current = { attendanceRev: null, telemetryRev: null, archiveRev: null, dateIst: null };
+    hostelSyncBaselineRef.current = { attendanceRev: null, telemetryRev: null, archiveRev: null, reportRev: null, dateIst: null };
     if (updateBannerTimerRef.current) {
       clearTimeout(updateBannerTimerRef.current);
       updateBannerTimerRef.current = null;
     }
+    if (hostelBannerTimerRef.current) {
+      clearTimeout(hostelBannerTimerRef.current);
+      hostelBannerTimerRef.current = null;
+    }
     setAcademicConnection('disconnected');
+    setHostelConnection(isHostelHoiFeatureEnabled() ? 'disconnected' : 'pending_integration');
     setPreferences(null);
     setLiveSyncState({ mode: 'idle', isUpdating: false, updatesCount: 0, lastRevision: null });
+    setHostelLiveSyncState({
+      mode: isHostelHoiFeatureEnabled() ? 'idle' : 'pending_integration',
+      isUpdating: false,
+      updatesCount: 0,
+      lastRevision: null,
+    });
     setSessionState({
       isAuthenticated: false,
       user: null,
@@ -74,6 +112,7 @@ export const HoiAuthProvider = ({ children }) => {
       sessionExpiresAtUtc: null,
       sessionNotice: notice,
       lastVerifiedSyncIst: null,
+      lastHostelSyncIst: null,
     });
   }, []);
 
@@ -131,8 +170,31 @@ export const HoiAuthProvider = ({ children }) => {
     () =>
       createHoiHostelApiClient({
         getToken: () => hostelTokenRef.current,
+        refreshSession,
+        onSessionRevoked: clearSession,
+        onStatusChange: (statusVal) => {
+          if (isHostelHoiFeatureEnabled()) {
+            setHostelConnection(statusVal);
+          }
+        },
       }),
-    []
+    [refreshSession, clearSession]
+  );
+
+  const revokeHostelSession = useCallback(
+    async ({ sessionId = null, revokeAll = false, reason = 'logout' } = {}) => {
+      if (!isHostelHoiFeatureEnabled() || !hostelTokenRef.current) return;
+      try {
+        await hostelApi.post('/api/hoi/v1/auth/revoke-session', {
+          session_id: sessionId,
+          revoke_all_user_sessions: Boolean(revokeAll),
+          reason,
+        });
+      } catch {
+        // Best-effort cross-backend revocation propagation when Hostel is reachable
+      }
+    },
+    [hostelApi]
   );
 
   const login = useCallback(
@@ -170,6 +232,11 @@ export const HoiAuthProvider = ({ children }) => {
 
       setPreferences(loadedPrefs);
       setAcademicConnection('connected');
+      setHostelConnection(
+        isHostelHoiFeatureEnabled()
+          ? (resp.hostel_token ? 'connected' : 'offline')
+          : 'pending_integration'
+      );
       setSessionState({
         isAuthenticated: true,
         user: meResp.user,
@@ -177,6 +244,7 @@ export const HoiAuthProvider = ({ children }) => {
         sessionExpiresAtUtc: resp.session_expires_at_utc || null,
         sessionNotice: null,
         lastVerifiedSyncIst: new Date().toISOString(),
+        lastHostelSyncIst: isHostelHoiFeatureEnabled() ? new Date().toISOString() : null,
       });
       return {
         ...meResp.user,
@@ -202,27 +270,34 @@ export const HoiAuthProvider = ({ children }) => {
   }, []);
 
   const forceRelogin = useCallback(
-    (notice) => {
+    async (notice, { revokeAll = false } = {}) => {
+      await revokeHostelSession({ revokeAll, reason: 'credential_or_session_change' });
+      try {
+        broadcastRef.current?.postMessage({ type: 'session_invalidated', notice });
+      } catch {
+        // Ignore BroadcastChannel errors
+      }
       academicApi.clearCache();
       hostelApi.clearCache();
       clearSession(notice || 'Credentials updated. Sign in again to continue.');
     },
-    [academicApi, hostelApi, clearSession]
+    [academicApi, hostelApi, revokeHostelSession, clearSession]
   );
 
   const logout = useCallback(async () => {
+    await Promise.allSettled([
+      revokeHostelSession({ revokeAll: false, reason: 'logout' }),
+      academicTokenRef.current ? academicApi.post('/api/hoi/v1/auth/logout', undefined) : Promise.resolve(),
+    ]);
     try {
-      if (academicTokenRef.current) {
-        await academicApi.post('/api/hoi/v1/auth/logout', undefined);
-      }
+      broadcastRef.current?.postMessage({ type: 'session_invalidated', notice: 'Signed out cleanly.' });
     } catch {
-      // Clear memory session even if backend is temporarily unreachable
-    } finally {
-      academicApi.clearCache();
-      hostelApi.clearCache();
-      clearSession(null);
+      // Ignore BroadcastChannel errors
     }
-  }, [academicApi, hostelApi, clearSession]);
+    academicApi.clearCache();
+    hostelApi.clearCache();
+    clearSession(null);
+  }, [academicApi, hostelApi, revokeHostelSession, clearSession]);
 
   const markSyncTimestamp = useCallback((ts = null, state = 'connected') => {
     setAcademicConnection(state);
@@ -231,10 +306,19 @@ export const HoiAuthProvider = ({ children }) => {
     }
   }, []);
 
+  const markHostelSyncTimestamp = useCallback((ts = null, state = 'connected') => {
+    if (!isHostelHoiFeatureEnabled()) return;
+    setHostelConnection(state);
+    if (ts) {
+      setSessionState((prev) => ({ ...prev, lastHostelSyncIst: ts }));
+    }
+  }, []);
+
   const triggerGlobalRefresh = useCallback(() => {
     academicApi.clearCache();
+    hostelApi.clearCache();
     setRefreshNonce((n) => n + 1);
-  }, [academicApi]);
+  }, [academicApi, hostelApi]);
 
   const applyRevisionSnapshot = useCallback(
     (snap) => {
@@ -294,7 +378,98 @@ export const HoiAuthProvider = ({ children }) => {
     [academicApi]
   );
 
-  // Automatic Live Sync: SSE push stream + conditional ETag 304 fallback + visibility pause/resume
+  const applyHostelRevisionSnapshot = useCallback(
+    (snap) => {
+      if (!snap || !snap.revision || !isHostelHoiFeatureEnabled()) return;
+      const base = hostelSyncBaselineRef.current;
+      if (base.attendanceRev === null) {
+        hostelSyncBaselineRef.current = {
+          attendanceRev: snap.attendance_revision,
+          telemetryRev: snap.telemetry_revision,
+          archiveRev: snap.archive_revision,
+          reportRev: snap.report_revision,
+          dateIst: snap.date_ist,
+        };
+        setHostelLiveSyncState((prev) => ({ ...prev, lastRevision: snap.revision }));
+        setHostelConnection('connected');
+        return;
+      }
+
+      const attChanged =
+        snap.attendance_revision !== base.attendanceRev ||
+        (snap.archive_revision && snap.archive_revision !== base.archiveRev) ||
+        snap.date_ist !== base.dateIst;
+      const telChanged = snap.telemetry_revision !== base.telemetryRev;
+      const repChanged = snap.report_revision && snap.report_revision !== base.reportRev;
+
+      if (!attChanged && !telChanged && !repChanged) {
+        setHostelLiveSyncState((prev) => ({ ...prev, lastRevision: snap.revision }));
+        return;
+      }
+
+      hostelSyncBaselineRef.current = {
+        attendanceRev: snap.attendance_revision,
+        telemetryRev: snap.telemetry_revision,
+        archiveRev: snap.archive_revision || base.archiveRev,
+        reportRev: snap.report_revision || base.reportRev,
+        dateIst: snap.date_ist,
+      };
+
+      if (attChanged) {
+        hostelApi.invalidateAttendanceCaches();
+        setHostelAttendanceSyncNonce((n) => n + 1);
+      }
+      if (telChanged) {
+        hostelApi.invalidateTelemetryCaches();
+        setHostelDeviceSyncNonce((n) => n + 1);
+      }
+      if (repChanged) {
+        hostelApi.invalidateReportCaches();
+      }
+
+      setHostelConnection('connected');
+      setSessionState((prev) => ({ ...prev, lastHostelSyncIst: new Date().toISOString() }));
+      setHostelLiveSyncState((prev) => ({
+        ...prev,
+        isUpdating: true,
+        updatesCount: prev.updatesCount + 1,
+        lastRevision: snap.revision,
+      }));
+      if (hostelBannerTimerRef.current) clearTimeout(hostelBannerTimerRef.current);
+      hostelBannerTimerRef.current = setTimeout(() => {
+        setHostelLiveSyncState((prev) => ({ ...prev, isUpdating: false }));
+      }, 1500);
+    },
+    [hostelApi]
+  );
+
+  // Multi-tab coordination without touching localStorage/sessionStorage
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return undefined;
+    try {
+      const ch = new BroadcastChannel('biosync_hoi_tab_sync');
+      broadcastRef.current = ch;
+      ch.onmessage = (ev) => {
+        if (ev?.data?.type === 'session_invalidated' && sessionState.isAuthenticated) {
+          academicApi.clearCache();
+          hostelApi.clearCache();
+          clearSession(ev.data.notice || 'Signed out from another tab.');
+        } else if (ev?.data?.type === 'refresh_requested' && sessionState.isAuthenticated) {
+          academicApi.clearCache();
+          hostelApi.clearCache();
+          setRefreshNonce((n) => n + 1);
+        }
+      };
+      return () => {
+        broadcastRef.current = null;
+        ch.close();
+      };
+    } catch {
+      return undefined;
+    }
+  }, [sessionState.isAuthenticated, academicApi, hostelApi, clearSession]);
+
+  // Automatic Academic Live Sync: SSE push stream + ETag 304 fallback + visibility pause/resume
   useEffect(() => {
     if (!sessionState.isAuthenticated) return undefined;
     const autoEnabled = preferences ? preferences.auto_refresh_enabled !== false : true;
@@ -395,7 +570,7 @@ export const HoiAuthProvider = ({ children }) => {
                 const payload = JSON.parse(dataLines.join('\n'));
                 applyRevisionSnapshot(payload);
               } catch {
-                // Ignore malformed keepalive/partial frame
+                // Ignore malformed partial frame
               }
             }
           }
@@ -445,6 +620,175 @@ export const HoiAuthProvider = ({ children }) => {
     };
   }, [sessionState.isAuthenticated, preferences, academicApi, applyRevisionSnapshot, refreshSession, clearSession]);
 
+  // Independent Automatic Hostel Live Sync: scoped SSE stream + ETag 304 fallback + visibility pause/resume
+  useEffect(() => {
+    if (!sessionState.isAuthenticated || !isHostelHoiFeatureEnabled()) return undefined;
+    const autoEnabled = preferences ? preferences.auto_refresh_enabled !== false : true;
+    if (!autoEnabled) {
+      setHostelLiveSyncState((prev) => ({ ...prev, mode: 'disabled' }));
+      return undefined;
+    }
+
+    let disposed = false;
+    let streamController = null;
+    let reconnectTimer = null;
+    let pollTimer = null;
+    let retryDelayMs = 2500;
+    let sseActive = false;
+
+    const checkHostelRevisionOnce = async () => {
+      if (disposed || document.hidden || !hostelTokenRef.current) return;
+      try {
+        const rev = await hostelApi.get('/api/hoi/v1/sync/revision');
+        if (!disposed && rev) {
+          applyHostelRevisionSnapshot(rev);
+          setHostelConnection('connected');
+        }
+      } catch {
+        if (!disposed) {
+          setHostelConnection('offline');
+        }
+      }
+    };
+
+    const scheduleFallbackPoll = () => {
+      if (pollTimer) clearInterval(pollTimer);
+      const rawSec = Number(preferences?.refresh_interval_seconds || 30);
+      const intervalMs = Math.min(Math.max(rawSec * 1000, 10000), 60000);
+      pollTimer = setInterval(() => {
+        if (!sseActive && !document.hidden) {
+          checkHostelRevisionOnce();
+        }
+      }, intervalMs);
+    };
+
+    const connectHostelSse = async () => {
+      if (disposed || document.hidden || !hostelTokenRef.current) return;
+      if (streamController) streamController.abort();
+      streamController = new AbortController();
+      const baseUrl = getHostelHoiBaseUrl();
+
+      try {
+        const res = await fetch(`${baseUrl}/api/hoi/v1/events/stream`, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${hostelTokenRef.current}`,
+            Accept: 'text/event-stream',
+            'ngrok-skip-browser-warning': 'true',
+          },
+          cache: 'no-store',
+          signal: streamController.signal,
+        });
+
+        if (res.status === 401) {
+          const ct401 = (res.headers.get('content-type') || '').toLowerCase();
+          const errJson = ct401.includes('application/json') ? await res.json().catch(() => ({})) : {};
+          const code = errJson?.detail?.error_code || '';
+          if (['SESSION_REVOKED', 'TOKEN_REVOKED', 'ACCOUNT_DISABLED'].includes(code)) {
+            if (!disposed) {
+              clearSession(errJson?.detail?.message || 'Your HOI session has been revoked.');
+            }
+            return;
+          }
+          const ok = await refreshSession();
+          if (ok && !disposed) {
+            reconnectTimer = setTimeout(connectHostelSse, 300);
+          } else if (!disposed) {
+            setHostelConnection('offline');
+          }
+          return;
+        }
+
+        if (!res.ok || !res.body) {
+          throw new Error(`Hostel SSE unavailable (${res.status})`);
+        }
+
+        sseActive = true;
+        retryDelayMs = 2500;
+        setHostelLiveSyncState((prev) => ({ ...prev, mode: 'sse' }));
+        setHostelConnection('connected');
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (!disposed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          let sepIdx;
+          while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+            const rawFrame = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+            let eventName = 'message';
+            const dataLines = [];
+            for (const line of rawFrame.split('\n')) {
+              if (!line || line.startsWith(':')) continue;
+              if (line.startsWith('event:')) eventName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+            }
+            if (eventName === 'session_revoked') {
+              if (!disposed) {
+                clearSession('Your HOI session was revoked or expired.');
+              }
+              return;
+            }
+            if (eventName === 'hoi_revision' && dataLines.length > 0) {
+              try {
+                const payload = JSON.parse(dataLines.join('\n'));
+                applyHostelRevisionSnapshot(payload);
+              } catch {
+                // Ignore malformed partial frame
+              }
+            }
+          }
+        }
+        sseActive = false;
+      } catch (err) {
+        sseActive = false;
+        if (err?.name === 'AbortError' || disposed || document.hidden) return;
+        setHostelConnection('offline');
+      }
+
+      if (!disposed && !document.hidden) {
+        setHostelLiveSyncState((prev) => ({ ...prev, mode: 'polling' }));
+        reconnectTimer = setTimeout(connectHostelSse, retryDelayMs);
+        retryDelayMs = Math.min(retryDelayMs * 2, 15000);
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (disposed) return;
+      if (document.hidden) {
+        sseActive = false;
+        if (streamController) streamController.abort();
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        setHostelLiveSyncState((prev) => ({ ...prev, mode: 'paused' }));
+      } else {
+        setHostelLiveSyncState((prev) => ({ ...prev, mode: 'sse' }));
+        checkHostelRevisionOnce();
+        connectHostelSse();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    scheduleFallbackPoll();
+    if (document.hidden) {
+      setHostelLiveSyncState((prev) => ({ ...prev, mode: 'paused' }));
+    } else {
+      connectHostelSse();
+    }
+
+    return () => {
+      disposed = true;
+      sseActive = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (streamController) streamController.abort();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pollTimer) clearInterval(pollTimer);
+    };
+  }, [sessionState.isAuthenticated, preferences, hostelApi, applyHostelRevisionSnapshot, refreshSession, clearSession]);
+
   // Proactive refresh 90 seconds before short-lived access token expires
   useEffect(() => {
     if (!sessionState.isAuthenticated || !sessionState.accessExpiresAtUtc) return undefined;
@@ -465,22 +809,29 @@ export const HoiAuthProvider = ({ children }) => {
       sessionExpiresAtUtc: sessionState.sessionExpiresAtUtc,
       sessionNotice: sessionState.sessionNotice,
       lastVerifiedSyncIst: sessionState.lastVerifiedSyncIst,
+      lastHostelSyncIst: sessionState.lastHostelSyncIst,
       academicConnection,
       hostelConnection,
       academicApi,
       hostelApi,
+      hostelEnabled: isHostelHoiFeatureEnabled(),
       dateRange,
       setDateRange,
       preferences,
       updateUserInSession,
       updatePreferencesInSession,
       forceRelogin,
+      revokeHostelSession,
       refreshNonce,
       attendanceSyncNonce,
       deviceSyncNonce,
+      hostelAttendanceSyncNonce,
+      hostelDeviceSyncNonce,
       liveSyncState,
+      hostelLiveSyncState,
       triggerGlobalRefresh,
       markSyncTimestamp,
+      markHostelSyncTimestamp,
       login,
       logout,
       clearSession,
@@ -496,12 +847,17 @@ export const HoiAuthProvider = ({ children }) => {
       updateUserInSession,
       updatePreferencesInSession,
       forceRelogin,
+      revokeHostelSession,
       refreshNonce,
       attendanceSyncNonce,
       deviceSyncNonce,
+      hostelAttendanceSyncNonce,
+      hostelDeviceSyncNonce,
       liveSyncState,
+      hostelLiveSyncState,
       triggerGlobalRefresh,
       markSyncTimestamp,
+      markHostelSyncTimestamp,
       login,
       logout,
       clearSession,

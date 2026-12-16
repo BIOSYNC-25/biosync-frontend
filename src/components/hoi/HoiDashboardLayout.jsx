@@ -53,6 +53,7 @@ export default function HoiDashboardLayout() {
     triggerGlobalRefresh,
     lastVerifiedSyncIst,
     liveSyncState,
+    hostelLiveSyncState,
     logout,
   } = useHoiAuth();
 
@@ -80,7 +81,11 @@ export default function HoiDashboardLayout() {
   const hostelBadge =
     hostelConnection === 'connected'
       ? { label: 'Hostel: Online', color: '#4ade80', bg: 'rgba(74, 222, 128, 0.12)', border: 'rgba(74, 222, 128, 0.35)' }
-      : { label: 'Hostel: Pending', color: '#9ca3af', bg: 'rgba(156, 163, 175, 0.12)', border: 'rgba(156, 163, 175, 0.35)' };
+      : hostelConnection === 'stale'
+        ? { label: 'Hostel: Stale', color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.12)', border: 'rgba(251, 191, 36, 0.35)' }
+        : hostelConnection === 'pending_integration'
+          ? { label: 'Hostel: Disabled', color: '#9ca3af', bg: 'rgba(156, 163, 175, 0.12)', border: 'rgba(156, 163, 175, 0.35)' }
+          : { label: 'Hostel: Offline', color: '#f87171', bg: 'rgba(248, 113, 113, 0.12)', border: 'rgba(248, 113, 113, 0.35)' };
 
   return (
     <div className={`hoi-shell ${collapsed ? 'sidebar-collapsed' : ''}`}>
@@ -183,7 +188,7 @@ export default function HoiDashboardLayout() {
             </button>
 
             <span
-              title={`Live Auto-Sync: ${liveSyncState?.mode || 'sse'}`}
+              title={`Academic Sync: ${liveSyncState?.mode || 'sse'} | Hostel Sync: ${hostelLiveSyncState?.mode || 'idle'}`}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -195,20 +200,20 @@ export default function HoiDashboardLayout() {
                 border: '1px solid #262626',
                 background: '#111',
                 color:
-                  liveSyncState?.isUpdating ? '#60a5fa' :
+                  liveSyncState?.isUpdating || hostelLiveSyncState?.isUpdating ? '#60a5fa' :
                   liveSyncState?.mode === 'paused' || liveSyncState?.mode === 'disabled' ? '#9ca3af' :
-                  liveSyncState?.mode === 'offline' ? '#f87171' : '#4ade80',
+                  liveSyncState?.mode === 'offline' && hostelLiveSyncState?.mode === 'offline' ? '#f87171' : '#4ade80',
                 letterSpacing: '0.04em',
                 textTransform: 'uppercase',
               }}
             >
-              {liveSyncState?.isUpdating
+              {liveSyncState?.isUpdating || hostelLiveSyncState?.isUpdating
                 ? 'Syncing...'
                 : liveSyncState?.mode === 'paused'
                 ? 'Sync Paused'
                 : liveSyncState?.mode === 'disabled'
                 ? 'Manual Sync'
-                : liveSyncState?.mode === 'offline'
+                : liveSyncState?.mode === 'offline' && hostelLiveSyncState?.mode === 'offline'
                 ? 'Sync Reconnecting'
                 : 'Auto-Sync Live'}
             </span>
@@ -469,6 +474,38 @@ const HOI_LAYOUT_CSS = `
     color: #fff;
   }
   .hoi-btn-secondary:disabled { opacity: 0.45; cursor: not-allowed; }
+  .hoi-tabs {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    align-items: center;
+  }
+  .hoi-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.44rem 0.8rem;
+    background: #161616;
+    color: #b5b5b5;
+    border: 1px solid #2b2b2b;
+    border-radius: 3px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .hoi-tab:hover {
+    background: #222;
+    border-color: #444;
+    color: #fff;
+  }
+  .hoi-tab.active {
+    background: #fff;
+    color: #000;
+    border-color: #fff;
+    font-weight: 800;
+  }
   .hoi-icon-btn {
     background: #1c1c1c;
     border: 1px solid #2e2e2e;

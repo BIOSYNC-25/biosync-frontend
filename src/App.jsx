@@ -201,6 +201,7 @@ function App() {
             <Route path="academic" element={<HoiAcademicPage />} />
             <Route path="hostel" element={<HoiHostelPage />} />
             <Route path="students" element={<HoiStudentsPage />} />
+            <Route path="students/hostel/:residentId" element={<HoiStudentsPage />} />
             <Route path="students/:empCode" element={<HoiStudentsPage />} />
             <Route path="departments" element={<HoiDepartmentPerformancePage />} />
             <Route path="watchlist" element={<Navigate to="/hoi" replace />} />

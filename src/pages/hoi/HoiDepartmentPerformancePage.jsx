@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useHoiAuth } from '../../utils/HoiAuthContext';
 import { buildDateQueryParams, formatPct } from '../../utils/hoiAnalyticsUtils';
 import {
@@ -12,46 +12,103 @@ import {
 } from '../../components/hoi/HoiShared';
 
 export default function HoiDepartmentPerformancePage() {
-  const { academicApi, dateRange, refreshNonce, attendanceSyncNonce } = useHoiAuth();
+  const {
+    academicApi,
+    hostelApi,
+    hostelEnabled,
+    dateRange,
+    refreshNonce,
+    attendanceSyncNonce,
+    hostelAttendanceSyncNonce,
+  } = useHoiAuth();
+
+  const [sourceMode, setSourceMode] = useState('academic'); // academic | hostel
+  const [hostelGroupFilter, setHostelGroupFilter] = useState('');
+  const [hostelGroupsList, setHostelGroupsList] = useState([]);
+
   const [deptsData, setDeptsData] = useState(null);
   const [heatmap, setHeatmap] = useState(null);
+  const [hostelDeptsData, setHostelDeptsData] = useState(null);
+  const [hostelHeatmap, setHostelHeatmap] = useState(null);
+
   const [sortBy, setSortBy] = useState('id');
   const [sortDir, setSortDir] = useState('asc');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const lastAttRef = React.useRef(attendanceSyncNonce);
+  const [hostelErr, setHostelErr] = useState(null);
+  const lastSyncRef = useRef({ att: attendanceSyncNonce, hatt: hostelAttendanceSyncNonce });
 
   const loadData = useCallback(async ({ signal, silent = false } = {}) => {
     if (!silent) setLoading(true);
     setError(null);
+    setHostelErr(null);
+    const qs = buildDateQueryParams(dateRange);
+
+    const tasks = [
+      Promise.all([
+        academicApi.get(`/api/hoi/v1/departments?${qs.toString()}`, { signal }),
+        academicApi.get(`/api/hoi/v1/attendance/heatmap?${qs.toString()}`, { signal }),
+      ])
+        .then(([dRes, hRes]) => {
+          if (signal?.aborted) return;
+          setDeptsData(dRes);
+          setHeatmap(hRes);
+        })
+        .catch((err) => {
+          if (err?.name !== 'AbortError') setError(err);
+        }),
+    ];
+
+    if (hostelEnabled) {
+      const hqs = new URLSearchParams(qs);
+      if (hostelGroupFilter) hqs.set('hostel_group', hostelGroupFilter);
+      tasks.push(
+        Promise.all([
+          hostelApi.get(`/api/hoi/v1/departments?${hqs.toString()}`, { signal }),
+          hostelApi.get(`/api/hoi/v1/attendance/heatmap?${hqs.toString()}`, { signal }),
+          hostelApi.get(`/api/hoi/v1/hostel-groups?${qs.toString()}`, { signal }).catch(() => null),
+        ])
+          .then(([hdRes, hhRes, gRes]) => {
+            if (signal?.aborted) return;
+            setHostelDeptsData(hdRes);
+            setHostelHeatmap(hhRes);
+            if (gRes?.hostel_groups) {
+              setHostelGroupsList(gRes.hostel_groups.map((g) => g.id));
+            }
+          })
+          .catch((err) => {
+            if (err?.name !== 'AbortError') setHostelErr(err);
+          })
+      );
+    }
+
     try {
-      const qs = buildDateQueryParams(dateRange).toString();
-      const [dRes, hRes] = await Promise.all([
-        academicApi.get(`/api/hoi/v1/departments?${qs}`, { signal }),
-        academicApi.get(`/api/hoi/v1/attendance/heatmap?${qs}`, { signal }),
-      ]);
-      if (signal?.aborted) return;
-      setDeptsData(dRes);
-      setHeatmap(hRes);
-    } catch (err) {
-      if (err?.name !== 'AbortError') setError(err);
+      await Promise.allSettled(tasks);
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [academicApi, dateRange]);
+  }, [academicApi, hostelApi, hostelEnabled, dateRange, hostelGroupFilter]);
 
   useEffect(() => {
     const controller = new AbortController();
-    const isAutoOnly = lastAttRef.current !== attendanceSyncNonce;
-    lastAttRef.current = attendanceSyncNonce;
-    loadData({ signal: controller.signal, silent: isAutoOnly && Boolean(deptsData) });
+    const isAutoOnly =
+      lastSyncRef.current.att !== attendanceSyncNonce ||
+      lastSyncRef.current.hatt !== hostelAttendanceSyncNonce;
+    lastSyncRef.current = { att: attendanceSyncNonce, hatt: hostelAttendanceSyncNonce };
+    loadData({ signal: controller.signal, silent: isAutoOnly && Boolean(deptsData || hostelDeptsData) });
     return () => controller.abort();
-  }, [loadData, refreshNonce, attendanceSyncNonce]);
+  }, [loadData, refreshNonce, attendanceSyncNonce, hostelAttendanceSyncNonce]);
 
-  if (loading && !deptsData) return <HoiLoadingState label="Loading Department Performance Intelligence..." />;
+  if (loading && !deptsData && !hostelDeptsData) {
+    return <HoiLoadingState label="Loading Department Performance Intelligence..." />;
+  }
 
-  const depts = (deptsData?.departments || [])
+  const isHostel = sourceMode === 'hostel' && hostelEnabled;
+  const activePayload = isHostel ? hostelDeptsData : deptsData;
+  const activeErr = isHostel ? hostelErr : error;
+
+  const rawList = (activePayload?.departments || [])
     .filter((d) => !search.trim() || d.id.toLowerCase().includes(search.trim().toLowerCase()))
     .slice()
     .sort((a, b) => {
@@ -79,21 +136,44 @@ export default function HoiDepartmentPerformancePage() {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
-      <HoiErrorBanner error={error} onRetry={() => loadData()} />
-      <HoiConfidenceBanner confidence={deptsData?.confidence} />
+      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.6rem', alignItems: 'center' }}>
+        <div className="hoi-tabs">
+          <button type="button" className={`hoi-tab ${!isHostel ? 'active' : ''}`} onClick={() => setSourceMode('academic')}>
+            Academic Departments
+          </button>
+          {hostelEnabled && (
+            <button type="button" className={`hoi-tab ${isHostel ? 'active' : ''}`} onClick={() => setSourceMode('hostel')}>
+              Hostel Departments
+            </button>
+          )}
+        </div>
 
-      <HoiCard title="Department Attendance Comparison (%)" subtitle="Recorded attendance % compared against the preceding equivalent period">
+        {isHostel && (
+          <select className="hoi-input-sm" value={hostelGroupFilter} onChange={(e) => setHostelGroupFilter(e.target.value)}>
+            <option value="">All Hostel Groups</option>
+            {hostelGroupsList.map((g) => <option key={g} value={g}>{g}</option>)}
+          </select>
+        )}
+      </div>
+
+      <HoiErrorBanner error={activeErr} onRetry={() => loadData()} />
+      {activePayload?.confidence && <HoiConfidenceBanner confidence={activePayload.confidence} />}
+
+      <HoiCard
+        title={isHostel ? 'Hostel Department Attendance Comparison (%)' : 'Academic Department Attendance Comparison (%)'}
+        subtitle="Factual recorded attendance % compared against the preceding equivalent period (independent denominators)"
+      >
         <HoiBarChart
-          labels={depts.map((d) => d.id)}
+          labels={rawList.map((d) => d.id)}
           datasets={[
             {
               label: 'Current Period %',
-              data: depts.map((d) => d.recorded_attendance_pct ?? 0),
-              backgroundColor: '#60a5fa',
+              data: rawList.map((d) => d.recorded_attendance_pct ?? 0),
+              backgroundColor: isHostel ? '#4ade80' : '#60a5fa',
             },
             {
               label: 'Previous Period %',
-              data: depts.map((d) => d.previous_period_pct ?? 0),
+              data: rawList.map((d) => d.previous_period_pct ?? 0),
               backgroundColor: 'rgba(156, 163, 175, 0.45)',
             },
           ]}
@@ -101,7 +181,7 @@ export default function HoiDepartmentPerformancePage() {
       </HoiCard>
 
       <HoiCard
-        title="Department Performance Scorecards"
+        title={isHostel ? 'Hostel Department Scorecards' : 'Academic Department Scorecards'}
         right={
           <input
             className="hoi-input-sm"
@@ -111,7 +191,7 @@ export default function HoiDepartmentPerformancePage() {
           />
         }
       >
-        {!depts.length ? (
+        {!rawList.length ? (
           <HoiEmptyState title="No Departments Found" />
         ) : (
           <div className="hoi-table-wrap">
@@ -119,7 +199,7 @@ export default function HoiDepartmentPerformancePage() {
               <thead>
                 <tr>
                   <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('id')}>Department</th>
-                  <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('active_students')}>Population</th>
+                  <th style={{ cursor: 'pointer' }} onClick={() => toggleSort(isHostel ? 'active_residents' : 'active_students')}>Population</th>
                   <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('recorded_attendance_pct')}>Rec. %</th>
                   <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('verified_attendance_pct')}>Ver. % (Subset)</th>
                   <th>Ver. Cov %</th>
@@ -131,63 +211,100 @@ export default function HoiDepartmentPerformancePage() {
                 </tr>
               </thead>
               <tbody>
-                {depts.map((d) => (
-                  <tr key={d.id}>
-                    <td><strong>{d.id}</strong></td>
-                    <td>{d.active_students}</td>
-                    <td style={{ color: '#e5e5e5', fontWeight: 700 }}>
-                      {formatPct(d.recorded_attendance_pct)}
-                    </td>
-                    <td>{formatPct(d.verified_attendance_pct, '—')}</td>
-                    <td>{formatPct(d.verification_coverage_pct, '—')}</td>
-                    <td>{formatPct(d.previous_period_pct, '—')}</td>
-                    <td style={{ color: d.delta_pct > 0 ? '#4ade80' : d.delta_pct < 0 ? '#f87171' : '#888' }}>
-                      {d.delta_pct !== null && d.delta_pct !== undefined ? `${d.delta_pct > 0 ? '+' : ''}${d.delta_pct}%` : '—'}
-                    </td>
-                    <td>{d.pending_verification}</td>
-                    <td>{formatPct(d.device_coverage_pct, 'N/A')}</td>
-                    <td><HoiConfidenceBadge status={d.confidence_label} /></td>
-                  </tr>
-                ))}
+                {rawList.map((d) => {
+                  const pop = isHostel ? d.active_residents : d.active_students;
+                  return (
+                    <tr key={d.id}>
+                      <td><strong>{d.id}</strong></td>
+                      <td>{pop}</td>
+                      <td style={{ color: '#e5e5e5', fontWeight: 700 }}>{formatPct(d.recorded_attendance_pct)}</td>
+                      <td>{formatPct(d.verified_attendance_pct, '—')}</td>
+                      <td>{formatPct(d.verification_coverage_pct, '—')}</td>
+                      <td>{formatPct(d.previous_period_pct, '—')}</td>
+                      <td style={{ color: d.delta_pct > 0 ? '#4ade80' : d.delta_pct < 0 ? '#f87171' : '#888' }}>
+                        {d.delta_pct !== null && d.delta_pct !== undefined ? `${d.delta_pct > 0 ? '+' : ''}${d.delta_pct}%` : '—'}
+                      </td>
+                      <td>{d.pending_verification}</td>
+                      <td>{formatPct(d.device_coverage_pct, 'N/A')}</td>
+                      <td><HoiConfidenceBadge status={d.confidence_label} /></td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </HoiCard>
 
-      <HoiCard title="Year vs Department Attendance Matrix (%)" subtitle="Cell shading reflects recorded attendance percentage in the selected period">
-        {!heatmap?.year_versus_department?.length ? (
-          <HoiEmptyState title="No Matrix Data" />
-        ) : (
-          <div className="hoi-table-wrap">
-            <table className="hoi-table">
-              <thead>
-                <tr>
-                  <th>Department</th>
-                  {(heatmap.years || []).map((y) => (
-                    <th key={y.token}>{y.label} ({y.token})</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {heatmap.year_versus_department.map((row) => (
-                  <tr key={row.department}>
-                    <td><strong>{row.department}</strong></td>
-                    {(heatmap.years || []).map((y) => {
-                      const val = row.years?.[y.token];
-                      return (
-                        <td key={y.token} style={{ background: cellColor(val), fontWeight: 700 }}>
-                          {val !== null && val !== undefined ? `${val.toFixed(2)}%` : '—'}
-                        </td>
-                      );
-                    })}
+      {isHostel ? (
+        <HoiCard title="Hostel Group vs Department Attendance Heatmap (%)" subtitle="Factual attendance % across dynamically discovered Hostel groups">
+          {!hostelHeatmap?.department_versus_hostel?.length ? (
+            <HoiEmptyState title="No Hostel Matrix Data" />
+          ) : (
+            <div className="hoi-table-wrap">
+              <table className="hoi-table">
+                <thead>
+                  <tr>
+                    <th>Department</th>
+                    {(hostelHeatmap.hostel_groups || []).map((g) => (
+                      <th key={g.code}>{g.code}</th>
+                    ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </HoiCard>
+                </thead>
+                <tbody>
+                  {hostelHeatmap.department_versus_hostel.map((row) => (
+                    <tr key={row.department}>
+                      <td><strong>{row.department}</strong></td>
+                      {(hostelHeatmap.hostel_groups || []).map((g) => {
+                        const val = row.hostel_groups?.[g.code];
+                        return (
+                          <td key={g.code} style={{ background: cellColor(val), fontWeight: 700 }}>
+                            {val !== null && val !== undefined ? `${val.toFixed(2)}%` : '—'}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </HoiCard>
+      ) : (
+        <HoiCard title="Year vs Department Attendance Matrix (%)" subtitle="Cell shading reflects recorded attendance percentage in the selected period">
+          {!heatmap?.year_versus_department?.length ? (
+            <HoiEmptyState title="No Matrix Data" />
+          ) : (
+            <div className="hoi-table-wrap">
+              <table className="hoi-table">
+                <thead>
+                  <tr>
+                    <th>Department</th>
+                    {(heatmap.years || []).map((y) => (
+                      <th key={y.token}>{y.label} ({y.token})</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {heatmap.year_versus_department.map((row) => (
+                    <tr key={row.department}>
+                      <td><strong>{row.department}</strong></td>
+                      {(heatmap.years || []).map((y) => {
+                        const val = row.years?.[y.token];
+                        return (
+                          <td key={y.token} style={{ background: cellColor(val), fontWeight: 700 }}>
+                            {val !== null && val !== undefined ? `${val.toFixed(2)}%` : '—'}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </HoiCard>
+      )}
     </div>
   );
 }

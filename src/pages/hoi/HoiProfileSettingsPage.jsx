@@ -218,7 +218,7 @@ export default function HoiProfileSettingsPage() {
         current_password: usernameForm.current_password,
       });
       setUsernameForm({ new_username: '', current_password: '' });
-      forceRelogin(`Username updated to "${nextUser}". Sign in with your updated username.`);
+      forceRelogin(`Username updated to "${nextUser}". Sign in with your updated username.`, { revokeAll: true });
     } catch (err) {
       setUsernameErr(err?.message || 'Failed to update username.');
     } finally {
@@ -249,7 +249,7 @@ export default function HoiProfileSettingsPage() {
         confirm_password: pwdForm.confirm_password,
       });
       setPwdForm({ current_password: '', new_password: '', confirm_password: '' });
-      forceRelogin('Password changed securely and previous sessions revoked. Sign in with your new password.');
+      forceRelogin('Password changed securely and previous sessions revoked. Sign in with your new password.', { revokeAll: true });
     } catch (err) {
       setPwdErr(err?.message || 'Failed to change password.');
     } finally {
@@ -264,7 +264,7 @@ export default function HoiProfileSettingsPage() {
     try {
       const res = await academicApi.del(`/api/hoi/v1/auth/sessions/${encodeURIComponent(sessionId)}`);
       if (wasCurrent || res?.revoked_current) {
-        forceRelogin('Current session was revoked. Please sign in again.');
+        forceRelogin('Current session was revoked. Please sign in again.', { revokeAll: false });
         return;
       }
       setSessionsMsg('Selected session revoked.');
@@ -285,7 +285,7 @@ export default function HoiProfileSettingsPage() {
       // Clear local session regardless
     } finally {
       setSessionBusyId(null);
-      forceRelogin('Signed out from all devices. Active sessions revoked.');
+      forceRelogin('Signed out from all devices. Active sessions revoked.', { revokeAll: true });
     }
   };
 
