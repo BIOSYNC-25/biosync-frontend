@@ -3,10 +3,14 @@ import {
   Activity,
   AlertTriangle,
   Calendar,
+  Check,
   Clock,
+  Edit2,
   Play,
   Plus,
+  Power,
   RefreshCw,
+  RotateCcw,
   Square,
   X,
 } from 'lucide-react';
@@ -14,6 +18,15 @@ import HostelAutomationDeviceSelection from '../../components/HostelAutomationDe
 import HostelAutomationStatusPanel from '../../components/HostelAutomationStatusPanel';
 import { useHostelAuth } from '../../utils/HostelAuthContext';
 import { useHostelRealtime } from '../../utils/HostelRealtimeContext';
+import {
+  HOUR_12_OPTIONS,
+  MINUTE_OPTIONS,
+  amPmPartsToHhmm,
+  computeNextScheduledPreview,
+  formatHhmmAmPm,
+  hhmmToAmPmParts,
+  normalizeSlotsFromConfig,
+} from '../../utils/hostelTimeUtils';
 import { useAdaptivePolling } from '../../utils/useAdaptivePolling';
 import { useHostelSyncMonitor } from '../../utils/useHostelSyncMonitor';
 
@@ -187,10 +200,21 @@ export default function HostelAutomationPage() {
   const [telemetry, setTelemetry] = useState(null);
   const [scopeData, setScopeData] = useState(null);
 
-  // Schedule form state
+  // Schedule form state (12-hour AM/PM multi-slot)
   const [requestedEnabled, setRequestedEnabled] = useState(false);
-  const [runTimes, setRunTimes] = useState(['09:00', '21:30']);
-  const [newTimeInput, setNewTimeInput] = useState('14:00');
+  const [scheduleSlots, setScheduleSlots] = useState([
+    { time_hhmm: '09:00', enabled: true },
+    { time_hhmm: '21:30', enabled: true },
+  ]);
+  const [pickerHour, setPickerHour] = useState('09');
+  const [pickerMinute, setPickerMinute] = useState('15');
+  const [pickerPeriod, setPickerPeriod] = useState('PM');
+  const [editingSlotTime, setEditingSlotTime] = useState(null);
+  const [editHour, setEditHour] = useState('09');
+  const [editMinute, setEditMinute] = useState('00');
+  const [editPeriod, setEditPeriod] = useState('AM');
+  const [leadMinutes, setLeadMinutes] = useState(5);
+  const [slotError, setSlotError] = useState(null);
   const [activeDays, setActiveDays] = useState([0, 1, 2, 3, 4, 5, 6]);
 
   // Offline recovery form state
@@ -223,8 +247,11 @@ export default function HostelAutomationPage() {
     configRef.current = cfg;
     setConfig(cfg);
     setRequestedEnabled(Boolean(cfg.requested_enabled));
-    setRunTimes(Array.isArray(cfg.retrieval_times) ? [...cfg.retrieval_times] : []);
+    setScheduleSlots(normalizeSlotsFromConfig(cfg));
     setActiveDays(Array.isArray(cfg.active_days) ? [...cfg.active_days] : []);
+    setLeadMinutes(cfg.morning_rollover_lead_minutes ?? 5);
+    setEditingSlotTime(null);
+    setSlotError(null);
     setOfflineRecoveryEnabled(
       cfg.offline_recovery_enabled !== undefined ? Boolean(cfg.offline_recovery_enabled) : true
     );
@@ -355,13 +382,30 @@ export default function HostelAutomationPage() {
   const scheduleDirty = useMemo(() => {
     if (!config) return false;
     if (Boolean(requestedEnabled) !== Boolean(config.requested_enabled)) return true;
-    const a = [...(config.retrieval_times || [])].sort().join(',');
-    const b = [...runTimes].sort().join(',');
-    if (a !== b) return true;
+    const serverSlots = normalizeSlotsFromConfig(config)
+      .map((s) => `${s.time_hhmm}:${s.enabled ? 1 : 0}`)
+      .join(',');
+    const formSlots = [...scheduleSlots]
+      .sort((x, y) => x.time_hhmm.localeCompare(y.time_hhmm))
+      .map((s) => `${s.time_hhmm}:${s.enabled ? 1 : 0}`)
+      .join(',');
+    if (serverSlots !== formSlots) return true;
+    if (Number(leadMinutes) !== Number(config.morning_rollover_lead_minutes ?? 5)) return true;
     const da = [...(config.active_days || [])].sort((x, y) => x - y).join(',');
     const db = [...activeDays].sort((x, y) => x - y).join(',');
     return da !== db;
-  }, [config, requestedEnabled, runTimes, activeDays]);
+  }, [config, requestedEnabled, scheduleSlots, activeDays, leadMinutes]);
+
+  const schedulePreview = useMemo(
+    () =>
+      computeNextScheduledPreview({
+        slots: scheduleSlots,
+        activeDays,
+        leadMinutes,
+        requestedEnabled,
+      }),
+    [scheduleSlots, activeDays, leadMinutes, requestedEnabled]
+  );
 
   const recoveryDirty = useMemo(() => {
     if (!config) return false;
@@ -382,10 +426,16 @@ export default function HostelAutomationPage() {
 
   const buildConfigUpdatePayload = (overrides = {}) => {
     if (!config) return null;
+    const sortedSlots = [...scheduleSlots].sort((x, y) => x.time_hhmm.localeCompare(y.time_hhmm));
+    const enabledTimes = sortedSlots.filter((s) => s.enabled !== false).map((s) => s.time_hhmm);
+    const disabledTimes = sortedSlots.filter((s) => s.enabled === false).map((s) => s.time_hhmm);
+    const effectiveLead = Math.max(5, Math.min(240, Number(leadMinutes) || 5));
     return {
       expected_revision: config.revision,
       requested_enabled: requestedEnabled,
-      retrieval_times: [...runTimes].sort(),
+      retrieval_times: enabledTimes,
+      disabled_retrieval_times: disabledTimes,
+      slots: sortedSlots,
       active_days: [...activeDays].sort((x, y) => x - y),
       timezone: config.timezone || 'Asia/Kolkata',
       selection_mode: config.selection_mode,
@@ -405,7 +455,7 @@ export default function HostelAutomationPage() {
       archival_enabled: config.archival_enabled,
       archival_time: config.archival_time,
       morning_rollover_mode: config.morning_rollover_mode,
-      morning_rollover_lead_minutes: config.morning_rollover_lead_minutes,
+      morning_rollover_lead_minutes: effectiveLead,
       fixed_rollover_time: config.fixed_rollover_time,
       startup_catchup_enabled: config.startup_catchup_enabled,
       catchup_max_hours: config.catchup_max_hours,
@@ -415,23 +465,43 @@ export default function HostelAutomationPage() {
   };
 
   const handleSaveSchedule = async () => {
-    if (runTimes.length === 0) {
-      setBanner({ type: 'error', text: 'Configure at least one automatic run time slot (HH:MM).' });
+    const enabledCount = scheduleSlots.filter((s) => s.enabled !== false).length;
+    if (scheduleSlots.length === 0 || enabledCount === 0) {
+      setBanner({
+        type: 'error',
+        text: 'Configure and enable at least one AM/PM execution time slot before saving.',
+      });
       return;
     }
     if (activeDays.length === 0) {
       setBanner({ type: 'error', text: 'Select at least one run day for scheduled execution.' });
       return;
     }
+    const leadNum = Number(leadMinutes);
+    if (!Number.isFinite(leadNum) || leadNum < 5 || leadNum > 240) {
+      setBanner({
+        type: 'error',
+        text: 'Daily preparation lead time must be between 5 and 240 minutes.',
+      });
+      return;
+    }
     const payload = buildConfigUpdatePayload();
     if (!payload) return;
     setSavingSchedule(true);
     setBanner(null);
+    setSlotError(null);
     try {
       const updated = await hostelApi.put('/api/automation/config', payload);
       applyServerConfig(updated);
       await refreshTelemetryOnly();
-      setBanner({ type: 'success', text: 'Automation schedule settings saved.' });
+      setBanner({
+        type: 'success',
+        text: `Automation schedule saved (REV ${updated.revision}). ${
+          updated.requested_enabled
+            ? `Next execution: ${schedulePreview.nextRunAmPm}`
+            : 'Scheduler saved in DISABLED state.'
+        }`,
+      });
     } catch (err) {
       setBanner({
         type: 'error',
@@ -441,6 +511,13 @@ export default function HostelAutomationPage() {
     } finally {
       setSavingSchedule(false);
     }
+  };
+
+  const handleDiscardScheduleChanges = () => {
+    if (config) {
+      applyServerConfig(config);
+    }
+    setBanner(null);
   };
 
   const handleSaveRecovery = async () => {
@@ -542,18 +619,63 @@ export default function HostelAutomationPage() {
   };
 
   const addRunTimeSlot = () => {
-    const cleaned = (newTimeInput || '').trim();
-    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(cleaned)) {
-      setBanner({ type: 'error', text: 'Enter a valid 24-hour time (HH:MM).' });
+    const converted = amPmPartsToHhmm(pickerHour, pickerMinute, pickerPeriod);
+    if (!converted) {
+      setSlotError('Select a valid Hour (01-12), Minute (00-59), and AM/PM period.');
       return;
     }
-    if (runTimes.includes(cleaned)) return;
-    setRunTimes((prev) => [...prev, cleaned].sort());
+    if (scheduleSlots.some((s) => s.time_hhmm === converted)) {
+      setSlotError(`Duplicate slot: ${formatHhmmAmPm(converted)} IST is already configured.`);
+      return;
+    }
+    setScheduleSlots((prev) =>
+      [...prev, { time_hhmm: converted, enabled: true }].sort((a, b) =>
+        a.time_hhmm.localeCompare(b.time_hhmm)
+      )
+    );
+    setSlotError(null);
     setBanner(null);
   };
 
-  const removeRunTimeSlot = (slot) => {
-    setRunTimes((prev) => prev.filter((item) => item !== slot));
+  const toggleSlotEnabled = (targetTime) => {
+    setScheduleSlots((prev) =>
+      prev.map((s) => (s.time_hhmm === targetTime ? { ...s, enabled: !s.enabled } : s))
+    );
+    setSlotError(null);
+  };
+
+  const startEditSlot = (targetTime) => {
+    const parts = hhmmToAmPmParts(targetTime) || { hour12: '09', minute: '00', period: 'AM' };
+    setEditingSlotTime(targetTime);
+    setEditHour(parts.hour12);
+    setEditMinute(parts.minute);
+    setEditPeriod(parts.period);
+    setSlotError(null);
+  };
+
+  const confirmEditSlot = (originalTime) => {
+    const converted = amPmPartsToHhmm(editHour, editMinute, editPeriod);
+    if (!converted) {
+      setSlotError('Select a valid Hour, Minute, and AM/PM period.');
+      return;
+    }
+    if (converted !== originalTime && scheduleSlots.some((s) => s.time_hhmm === converted)) {
+      setSlotError(`Duplicate slot: ${formatHhmmAmPm(converted)} IST already exists.`);
+      return;
+    }
+    setScheduleSlots((prev) =>
+      prev
+        .map((s) => (s.time_hhmm === originalTime ? { ...s, time_hhmm: converted } : s))
+        .sort((a, b) => a.time_hhmm.localeCompare(b.time_hhmm))
+    );
+    setEditingSlotTime(null);
+    setSlotError(null);
+  };
+
+  const removeRunTimeSlot = (slotTime) => {
+    setScheduleSlots((prev) => prev.filter((item) => item.time_hhmm !== slotTime));
+    if (editingSlotTime === slotTime) setEditingSlotTime(null);
+    setSlotError(null);
   };
 
   const toggleDay = (dayId) => {
@@ -931,74 +1053,234 @@ export default function HostelAutomationPage() {
             </div>
           </div>
 
-          {/* Multi-slot 24h Run Times */}
+          {/* Multi-slot AM/PM Run Times */}
           <div>
             <div
               style={{
-                fontSize: '0.68rem',
-                fontWeight: 800,
-                letterSpacing: '0.11em',
-                color: '#9ca3af',
-                textTransform: 'uppercase',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '0.5rem',
                 marginBottom: '0.55rem',
               }}
             >
-              AUTOMATIC RUN TIMES (24H)
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginBottom: '0.75rem' }}>
-              {runTimes.map((slot) => (
-                <span
-                  key={slot}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '0.45rem',
-                    padding: '0.4rem 0.7rem',
-                    background: '#0a0a0a',
-                    border: '1px solid #333',
-                    borderRadius: '2px',
-                    fontFamily: 'monospace',
-                    fontSize: '0.82rem',
-                    fontWeight: 700,
-                    color: '#fff',
-                  }}
-                >
-                  {slot}
-                  <button
-                    type="button"
-                    aria-label={`Remove schedule slot ${slot}`}
-                    onClick={() => removeRunTimeSlot(slot)}
-                    style={{
-                      background: 'transparent',
-                      border: 'none',
-                      color: '#888',
-                      cursor: 'pointer',
-                      padding: 0,
-                      display: 'inline-flex',
-                    }}
-                  >
-                    <X size={13} />
-                  </button>
-                </span>
-              ))}
+              <span
+                style={{
+                  fontSize: '0.68rem',
+                  fontWeight: 800,
+                  letterSpacing: '0.11em',
+                  color: '#9ca3af',
+                  textTransform: 'uppercase',
+                }}
+              >
+                AUTOMATIC EXECUTION SLOTS (IST · AM / PM)
+              </span>
+              <span style={{ fontSize: '0.67rem', fontFamily: 'monospace', color: '#777' }}>
+                {scheduleSlots.filter((s) => s.enabled !== false).length} ENABLED / {scheduleSlots.length} CONFIGURED
+              </span>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
-              <input
-                type="time"
-                aria-label="Add scheduled run time"
-                value={newTimeInput}
-                onChange={(e) => setNewTimeInput(e.target.value)}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.55rem', marginBottom: '0.85rem' }}>
+              {scheduleSlots.map((slot) => {
+                const isEditing = editingSlotTime === slot.time_hhmm;
+                const amPmLabel = formatHhmmAmPm(slot.time_hhmm);
+                if (isEditing) {
+                  return (
+                    <div
+                      key={slot.time_hhmm}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '0.35rem',
+                        padding: '0.35rem 0.55rem',
+                        background: '#0a0a0a',
+                        border: '1px solid #fff',
+                        borderRadius: '2px',
+                      }}
+                    >
+                      <select
+                        aria-label={`Edit hour for ${amPmLabel}`}
+                        value={editHour}
+                        onChange={(e) => setEditHour(e.target.value)}
+                        style={{ background: '#141414', color: '#fff', border: '1px solid #333', borderRadius: '2px', padding: '0.25rem 0.35rem', fontFamily: 'monospace', fontSize: '0.78rem' }}
+                      >
+                        {HOUR_12_OPTIONS.map((h) => (
+                          <option key={h} value={h}>{h}</option>
+                        ))}
+                      </select>
+                      <span style={{ color: '#666', fontWeight: 900 }}>:</span>
+                      <select
+                        aria-label={`Edit minute for ${amPmLabel}`}
+                        value={editMinute}
+                        onChange={(e) => setEditMinute(e.target.value)}
+                        style={{ background: '#141414', color: '#fff', border: '1px solid #333', borderRadius: '2px', padding: '0.25rem 0.35rem', fontFamily: 'monospace', fontSize: '0.78rem' }}
+                      >
+                        {MINUTE_OPTIONS.map((m) => (
+                          <option key={m} value={m}>{m}</option>
+                        ))}
+                      </select>
+                      <select
+                        aria-label={`Edit period for ${amPmLabel}`}
+                        value={editPeriod}
+                        onChange={(e) => setEditPeriod(e.target.value)}
+                        style={{ background: '#141414', color: '#fff', border: '1px solid #333', borderRadius: '2px', padding: '0.25rem 0.35rem', fontFamily: 'monospace', fontSize: '0.78rem' }}
+                      >
+                        <option value="AM">AM</option>
+                        <option value="PM">PM</option>
+                      </select>
+                      <button
+                        type="button"
+                        aria-label={`Save edited slot ${amPmLabel}`}
+                        onClick={() => confirmEditSlot(slot.time_hhmm)}
+                        style={{ background: '#fff', color: '#000', border: 'none', borderRadius: '2px', padding: '0.26rem 0.45rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center' }}
+                      >
+                        <Check size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Cancel slot edit"
+                        onClick={() => { setEditingSlotTime(null); setSlotError(null); }}
+                        style={{ background: '#1a1a1a', color: '#aaa', border: '1px solid #333', borderRadius: '2px', padding: '0.26rem 0.4rem', cursor: 'pointer', display: 'inline-flex', alignItems: 'center' }}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  );
+                }
+                return (
+                  <div
+                    key={slot.time_hhmm}
+                    data-slot-time={slot.time_hhmm}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.45rem',
+                      padding: '0.42rem 0.65rem',
+                      background: slot.enabled ? '#0a0a0a' : '#111',
+                      border: slot.enabled ? '1px solid #3a3a3a' : '1px dashed #2c2c2c',
+                      borderRadius: '2px',
+                      fontFamily: 'monospace',
+                      fontSize: '0.8rem',
+                      fontWeight: 800,
+                      color: slot.enabled ? '#fff' : '#6b7280',
+                    }}
+                  >
+                    <span>{amPmLabel} IST</span>
+                    <button
+                      type="button"
+                      aria-label={`${slot.enabled ? 'Disable' : 'Enable'} schedule slot ${amPmLabel}`}
+                      title={slot.enabled ? 'Enabled (click to disable)' : 'Disabled (click to enable)'}
+                      onClick={() => toggleSlotEnabled(slot.time_hhmm)}
+                      style={{
+                        background: slot.enabled ? 'rgba(74,222,128,0.12)' : '#1a1a1a',
+                        border: slot.enabled ? '1px solid rgba(34,197,94,0.45)' : '1px solid #333',
+                        borderRadius: '2px',
+                        color: slot.enabled ? '#4ade80' : '#9ca3af',
+                        fontSize: '0.62rem',
+                        fontWeight: 900,
+                        padding: '0.12rem 0.35rem',
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '0.2rem',
+                      }}
+                    >
+                      <Power size={10} />
+                      {slot.enabled ? 'ON' : 'OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Edit schedule slot ${amPmLabel}`}
+                      onClick={() => startEditSlot(slot.time_hhmm)}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        color: '#9ca3af',
+                        cursor: 'pointer',
+                        padding: '0.1rem',
+                        display: 'inline-flex',
+                      }}
+                    >
+                      <Edit2 size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Remove schedule slot ${amPmLabel}`}
+                      onClick={() => removeRunTimeSlot(slot.time_hhmm)}
+                      style={{
+                        background: 'transparent',
+                        border: 'none',
+                        color: '#888',
+                        cursor: 'pointer',
+                        padding: '0.1rem',
+                        display: 'inline-flex',
+                      }}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <select
+                aria-label="Scheduled hour"
+                value={pickerHour}
+                onChange={(e) => { setPickerHour(e.target.value); setSlotError(null); }}
                 style={{
                   background: '#0a0a0a',
                   border: '1px solid #2f2f2f',
                   borderRadius: '2px',
                   color: '#fff',
-                  padding: '0.45rem 0.65rem',
+                  padding: '0.48rem 0.55rem',
                   fontFamily: 'monospace',
                   fontSize: '0.82rem',
                 }}
-              />
+              >
+                {HOUR_12_OPTIONS.map((h) => (
+                  <option key={h} value={h}>{h}</option>
+                ))}
+              </select>
+              <span style={{ color: '#666', fontWeight: 900 }}>:</span>
+              <select
+                aria-label="Scheduled minute"
+                value={pickerMinute}
+                onChange={(e) => { setPickerMinute(e.target.value); setSlotError(null); }}
+                style={{
+                  background: '#0a0a0a',
+                  border: '1px solid #2f2f2f',
+                  borderRadius: '2px',
+                  color: '#fff',
+                  padding: '0.48rem 0.55rem',
+                  fontFamily: 'monospace',
+                  fontSize: '0.82rem',
+                }}
+              >
+                {MINUTE_OPTIONS.map((m) => (
+                  <option key={m} value={m}>{m}</option>
+                ))}
+              </select>
+              <select
+                aria-label="Scheduled period"
+                value={pickerPeriod}
+                onChange={(e) => { setPickerPeriod(e.target.value); setSlotError(null); }}
+                style={{
+                  background: '#0a0a0a',
+                  border: '1px solid #2f2f2f',
+                  borderRadius: '2px',
+                  color: '#fff',
+                  padding: '0.48rem 0.55rem',
+                  fontFamily: 'monospace',
+                  fontSize: '0.82rem',
+                  fontWeight: 800,
+                }}
+              >
+                <option value="AM">AM</option>
+                <option value="PM">PM</option>
+              </select>
               <button
                 type="button"
                 onClick={addRunTimeSlot}
@@ -1021,6 +1303,109 @@ export default function HostelAutomationPage() {
                 <Plus size={13} />
                 ADD TIME
               </button>
+            </div>
+
+            {slotError && (
+              <div
+                role="alert"
+                style={{
+                  marginTop: '0.55rem',
+                  padding: '0.45rem 0.7rem',
+                  background: '#221111',
+                  border: '1px solid #7f1d1d',
+                  color: '#fca5a5',
+                  fontSize: '0.74rem',
+                  borderRadius: '2px',
+                }}
+              >
+                {slotError}
+              </div>
+            )}
+          </div>
+
+          {/* Daily Preparation Lead & Live Schedule Preview */}
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+              gap: '0.85rem',
+              padding: '0.85rem 1rem',
+              background: '#0a0a0a',
+              border: '1px solid #222',
+              borderRadius: '2px',
+              alignItems: 'center',
+            }}
+          >
+            <div>
+              <label
+                htmlFor="prep-lead-minutes"
+                style={{
+                  display: 'block',
+                  fontSize: '0.63rem',
+                  fontWeight: 800,
+                  letterSpacing: '0.09em',
+                  color: '#9ca3af',
+                  textTransform: 'uppercase',
+                  marginBottom: '0.35rem',
+                }}
+              >
+                DAILY PREPARATION LEAD (MIN)
+              </label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <input
+                  id="prep-lead-minutes"
+                  type="number"
+                  min={5}
+                  max={240}
+                  value={leadMinutes}
+                  onChange={(e) => setLeadMinutes(e.target.value)}
+                  style={{
+                    width: '86px',
+                    background: '#141414',
+                    border: '1px solid #2f2f2f',
+                    borderRadius: '2px',
+                    color: '#fff',
+                    padding: '0.38rem 0.55rem',
+                    fontFamily: 'monospace',
+                    fontSize: '0.82rem',
+                  }}
+                />
+                <span style={{ fontSize: '0.69rem', color: '#777' }}>
+                  min before first slot (default 5m)
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <div style={{ fontSize: '0.63rem', fontWeight: 800, letterSpacing: '0.09em', color: '#777', textTransform: 'uppercase' }}>
+                NEXT SCHEDULED EXECUTION
+              </div>
+              <div
+                data-testid="next-scheduled-preview"
+                style={{ fontSize: '0.86rem', fontWeight: 900, fontFamily: 'monospace', color: '#60a5fa', marginTop: '0.2rem' }}
+              >
+                {schedulePreview.nextRunAmPm}
+              </div>
+              <div style={{ fontSize: '0.66rem', fontFamily: 'monospace', color: '#777' }}>
+                {schedulePreview.nextRunDateIso || 'No active schedule date'}
+              </div>
+            </div>
+
+            <div>
+              <div style={{ fontSize: '0.63rem', fontWeight: 800, letterSpacing: '0.09em', color: '#777', textTransform: 'uppercase' }}>
+                DAILY WORKBOOK PREPARATION ({Math.max(5, Math.min(240, Number(leadMinutes) || 5))}M LEAD)
+              </div>
+              <div
+                data-testid="next-preparation-preview"
+                style={{ fontSize: '0.86rem', fontWeight: 900, fontFamily: 'monospace', color: '#4ade80', marginTop: '0.2rem' }}
+              >
+                {schedulePreview.nextPrepAmPm}
+              </div>
+              <div style={{ fontSize: '0.66rem', fontFamily: 'monospace', color: '#777' }}>
+                {schedulePreview.nextPrepDateIso
+                  ? `${schedulePreview.nextPrepDateIso}${schedulePreview.prepCrossesMidnight ? ' (pre-midnight stage)' : ''}`
+                  : 'Clear & archive previous day before first run'}
+              </div>
             </div>
           </div>
 
@@ -1121,28 +1506,55 @@ export default function HostelAutomationPage() {
               borderTop: '1px solid #222',
             }}
           >
-            <div style={{ fontSize: '0.74rem', color: scheduleDirty ? '#fff' : '#777' }}>
-              {scheduleDirty ? 'Unsaved automation schedule changes.' : 'Schedule settings synced.'}
+            <div style={{ fontSize: '0.74rem', color: scheduleDirty ? '#fbbf24' : '#777' }}>
+              {scheduleDirty ? 'Unsaved automation schedule changes pending save.' : 'Schedule settings synced with server.'}
             </div>
-            <button
-              type="button"
-              onClick={handleSaveSchedule}
-              disabled={savingSchedule || !scheduleDirty}
-              style={{
-                background: !scheduleDirty || savingSchedule ? '#2a2a2a' : '#fff',
-                color: !scheduleDirty || savingSchedule ? '#777' : '#000',
-                border: 'none',
-                borderRadius: '2px',
-                padding: '0.65rem 1.35rem',
-                fontSize: '0.75rem',
-                fontWeight: 900,
-                letterSpacing: '0.1em',
-                textTransform: 'uppercase',
-                cursor: !scheduleDirty || savingSchedule ? 'not-allowed' : 'pointer',
-              }}
-            >
-              {savingSchedule ? 'SAVING...' : 'SAVE SETTINGS'}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
+              {scheduleDirty && (
+                <button
+                  type="button"
+                  onClick={handleDiscardScheduleChanges}
+                  disabled={savingSchedule}
+                  style={{
+                    background: '#141414',
+                    color: '#d1d5db',
+                    border: '1px solid #333',
+                    borderRadius: '2px',
+                    padding: '0.62rem 1rem',
+                    fontSize: '0.72rem',
+                    fontWeight: 800,
+                    letterSpacing: '0.08em',
+                    textTransform: 'uppercase',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                  }}
+                >
+                  <RotateCcw size={12} />
+                  DISCARD UNSAVED CHANGES
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleSaveSchedule}
+                disabled={savingSchedule || !scheduleDirty}
+                style={{
+                  background: !scheduleDirty || savingSchedule ? '#2a2a2a' : '#fff',
+                  color: !scheduleDirty || savingSchedule ? '#777' : '#000',
+                  border: 'none',
+                  borderRadius: '2px',
+                  padding: '0.65rem 1.35rem',
+                  fontSize: '0.75rem',
+                  fontWeight: 900,
+                  letterSpacing: '0.1em',
+                  textTransform: 'uppercase',
+                  cursor: !scheduleDirty || savingSchedule ? 'not-allowed' : 'pointer',
+                }}
+              >
+                {savingSchedule ? 'SAVING...' : 'SAVE SETTINGS'}
+              </button>
+            </div>
           </div>
         </div>
       </section>

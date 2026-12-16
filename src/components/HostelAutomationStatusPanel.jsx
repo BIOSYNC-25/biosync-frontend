@@ -13,6 +13,13 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
+import {
+  formatHhmmAmPm,
+  formatIstAmPm,
+  formatIstTimeAmPm,
+  mapPrepLifecycleLabel,
+  reconcilePunchCounters,
+} from '../utils/hostelTimeUtils';
 
 const STATUS_BADGE_THEMES = {
   green: {
@@ -52,45 +59,19 @@ function isFiniteNumber(val) {
 }
 
 function formatIst(value) {
-  if (!value) return '—';
-  try {
-    const dt = new Date(value);
-    if (Number.isNaN(dt.getTime())) return String(value);
-    return dt.toLocaleString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: 'short',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    });
-  } catch {
-    return String(value);
-  }
+  return formatIstAmPm(value, { includeSeconds: true });
 }
 
 function formatTimeOnlyIst(value) {
-  if (!value) return '—';
-  try {
-    const dt = new Date(value);
-    if (Number.isNaN(dt.getTime())) return String(value);
-    return dt.toLocaleTimeString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }) + ' IST';
-  } catch {
-    return String(value);
-  }
+  return formatIstTimeAmPm(value);
 }
 
 function statusThemeFor(rawStatus) {
   const st = String(rawStatus || '').toUpperCase();
   if (
     st === 'COMPLETED' ||
+    st === 'READY' ||
+    st === 'PREPARED_CURRENT_DAY_DATA_PRESERVED' ||
     st === 'DAILY_PREPARED' ||
     st === 'SKIPPED_ALREADY_COLLECTED' ||
     st === 'SUCCESS_WITH_RECORDS' ||
@@ -98,10 +79,24 @@ function statusThemeFor(rawStatus) {
   ) {
     return 'green';
   }
-  if (st === 'RUNNING' || st === 'RECOVERY_WAIT' || st === 'QUEUED' || st === 'PREPARATION_STAGED') {
+  if (
+    st === 'RUNNING' ||
+    st === 'RECOVERY_WAIT' ||
+    st === 'QUEUED' ||
+    st === 'PREPARATION_STAGED' ||
+    st === 'PREPARING' ||
+    st === 'BACKUP_VERIFIED' ||
+    st === 'SCHEDULED'
+  ) {
     return 'blue';
   }
-  if (st === 'PARTIAL' || st === 'COMPLETED_WITH_WARNINGS' || st === 'CATCHUP_PENDING') {
+  if (
+    st === 'PARTIAL' ||
+    st === 'COMPLETED_WITH_WARNINGS' ||
+    st === 'CATCHUP_PENDING' ||
+    st === 'OVERDUE' ||
+    st === 'RECOVERY_REQUIRED'
+  ) {
     return 'amber';
   }
   if (
@@ -230,8 +225,11 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
     if (safeStatus.catchup_due_at) return formatTimeOnlyIst(safeStatus.catchup_due_at);
     if (config && config.requested_enabled === false) return 'Disabled';
     if (safeStatus.next_scheduled_run) return formatTimeOnlyIst(safeStatus.next_scheduled_run);
-    return configuredSlots.length > 0 ? `${configuredSlots[0]} IST` : 'Not Scheduled';
+    return configuredSlots.length > 0 ? `${formatHhmmAmPm(configuredSlots[0])} IST` : 'Not Scheduled';
   }, [safeStatus.catchup_due_at, safeStatus.next_scheduled_run, config, configuredSlots]);
+
+  const latestPunches = useMemo(() => reconcilePunchCounters(latestExecution), [latestExecution]);
+  const selectedPunches = useMemo(() => reconcilePunchCounters(selectedExecution), [selectedExecution]);
 
   const openCycleInHistory = (cycleId, filter = 'all') => {
     if (cycleId) setSelectedCycleId(cycleId);
@@ -368,7 +366,22 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-            <StatusPill status={dailyPrep.stage || 'PREPARATION_PENDING'} />
+            <StatusPill status={dailyPrep.lifecycle_state || dailyPrep.stage || 'SCHEDULED'} />
+            <span
+              style={{
+                fontSize: '0.64rem',
+                fontFamily: 'monospace',
+                fontWeight: 800,
+                padding: '0.18rem 0.5rem',
+                borderRadius: '2px',
+                background: '#161616',
+                border: '1px solid #2e2e2e',
+                color: '#d1d5db',
+                textTransform: 'uppercase',
+              }}
+            >
+              {dailyPrep.preparation_mode || 'Scheduled'}
+            </span>
             <span
               style={{
                 display: 'inline-flex',
@@ -400,7 +413,15 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
         >
           <div>
             <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
-              NEXT DAILY PREPARATION ({dailyPrep.lead_minutes ?? 10}M LEAD)
+              PREPARATION LIFECYCLE
+            </div>
+            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#fff', marginTop: '0.2rem' }}>
+              {mapPrepLifecycleLabel(dailyPrep)}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              NEXT DAILY PREPARATION ({dailyPrep.lead_minutes ?? 5}M LEAD)
             </div>
             <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#e5e7eb', marginTop: '0.2rem' }}>
               {formatIst(dailyPrep.next_preparation_at || dailyPrep.scheduled_for)}
@@ -408,10 +429,10 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
           </div>
           <div>
             <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
-              PREPARATION STATUS
+              FIRST SCHEDULED EXECUTION
             </div>
-            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#fff', marginTop: '0.2rem' }}>
-              {dailyPrep.stage || 'PREPARATION_PENDING'}
+            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#60a5fa', marginTop: '0.2rem' }}>
+              {dailyPrep.first_scheduled_execution ? `${formatHhmmAmPm(dailyPrep.first_scheduled_execution)} IST` : '—'}
             </div>
           </div>
           <div>
@@ -420,14 +441,43 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
             </div>
             <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#d1d5db', marginTop: '0.2rem' }}>
               {formatIst(dailyPrep.last_successful_clearance_at || dailyPrep.executed_at)}
+              {dailyPrep.duration_ms != null ? ` (${dailyPrep.duration_ms}ms)` : ''}
             </div>
           </div>
           <div>
             <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
-              ACTIVE WORKBOOK DATE
+              WORKBOOK &amp; MASTER PARITY
             </div>
-            <div style={{ fontSize: '0.74rem', fontFamily: 'monospace', color: '#fff', marginTop: '0.2rem' }}>
-              {dailyPrep.active_workbook_date || safeStatus.current_work_date || '—'}
+            <div style={{ fontSize: '0.72rem', fontFamily: 'monospace', color: '#fff', marginTop: '0.2rem' }}>
+              WB Date: {dailyPrep.active_workbook_date || safeStatus.current_work_date || '—'} ·{' '}
+              {dailyPrep.managed_workbook_sync_status || 'VERIFIED'} /{' '}
+              {dailyPrep.admin_master_sync_status || 'SYNCHRONIZED'}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              PRESERVED ROSTER &amp; STRUCTURE
+            </div>
+            <div style={{ fontSize: '0.72rem', fontFamily: 'monospace', color: '#d1d5db', marginTop: '0.2rem' }}>
+              {dailyPrep.preserved_worksheet_count ?? 0} sheets · {dailyPrep.preserved_resident_count ?? 0} residents ·{' '}
+              {dailyPrep.canonical_structure_verified ? 'A-J OK' : 'Pending'}
+            </div>
+          </div>
+          <div>
+            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
+              DB RECONCILIATION &amp; CLEARANCE
+            </div>
+            <div
+              style={{
+                fontSize: '0.74rem',
+                fontFamily: 'monospace',
+                color: dailyPrep.backup_verified ? '#4ade80' : dailyPrep.stage === 'BACKUP_FAILED' ? '#f87171' : '#fbbf24',
+                marginTop: '0.2rem',
+              }}
+            >
+              {dailyPrep.database_reconciliation_status || 'PENDING'} ·{' '}
+              {dailyPrep.backup_verification_status || (dailyPrep.backup_verified ? 'VERIFIED' : 'PENDING')}
+              {dailyPrep.cleared_rows_count ? ` · ${dailyPrep.cleared_rows_count} cleared` : ''}
             </div>
           </div>
           <div>
@@ -446,22 +496,6 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
               {dailyPrep.pre_clearance_backup_path ||
                 dailyPrep.pre_clearance_archive_path ||
                 'No pre-clearance backup yet'}
-            </div>
-          </div>
-          <div>
-            <div style={{ fontSize: '0.6rem', color: '#777', fontWeight: 800, letterSpacing: '0.08em' }}>
-              BACKUP VERIFICATION STATUS
-            </div>
-            <div
-              style={{
-                fontSize: '0.74rem',
-                fontFamily: 'monospace',
-                color: dailyPrep.backup_verified ? '#4ade80' : dailyPrep.stage === 'BACKUP_FAILED' ? '#f87171' : '#fbbf24',
-                marginTop: '0.2rem',
-              }}
-            >
-              {dailyPrep.backup_verification_status || (dailyPrep.backup_verified ? 'VERIFIED' : 'PENDING')}
-              {dailyPrep.cleared_rows_count ? ` · ${dailyPrep.cleared_rows_count} cleared` : ''}
             </div>
           </div>
           <div>
@@ -721,7 +755,7 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                 {configuredSlots.length}
               </div>
               <div style={{ fontSize: '0.64rem', color: '#888', fontWeight: 700 }}>
-                {configuredSlots.length > 0 ? configuredSlots.join(', ') : 'NO SLOTS CONFIGURED'}
+                {configuredSlots.length > 0 ? configuredSlots.map(formatHhmmAmPm).join(', ') : 'NO SLOTS CONFIGURED'}
               </div>
             </button>
 
@@ -804,10 +838,10 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
                 <div>
                   <h4 style={{ fontSize: '0.76rem', fontWeight: 900, color: '#fff', margin: 0, textTransform: 'uppercase', letterSpacing: '0.08em' }}>
-                    LATEST EXECUTION SNAPSHOT ({latestExecution.slot_time_hhmm ? `${latestExecution.slot_time_hhmm} HRS` : latestExecution.cycle_id} · {latestExecution.trigger_source})
+                    LATEST EXECUTION SNAPSHOT ({latestExecution.slot_time_hhmm ? `${formatHhmmAmPm(latestExecution.slot_time_hhmm)} IST` : latestExecution.cycle_id} · {latestExecution.trigger_source})
                   </h4>
                   <p style={{ margin: '0.2rem 0 0 0', fontSize: '0.7rem', color: '#888' }}>
-                    Stage: {latestExecution.workflow_stage || latestExecution.status} · Excel: {latestExecution.excel_verified === true ? 'VERIFIED' : latestExecution.excel_verified === false ? 'FAILED' : 'N/A'} · Combine: {latestExecution.combine_status || 'PENDING'} · Text: {latestExecution.text_output_verified ? 'VERIFIED' : (latestExecution.text_output_status || 'PENDING')}
+                    Stage: {latestExecution.workflow_stage || latestExecution.status} · Excel: {latestExecution.excel_verified === true ? 'VERIFIED' : latestExecution.excel_verified === false ? 'FAILED' : 'N/A'} · Combine: {latestExecution.combine_status || 'PENDING'} · Text: {latestExecution.text_output_verified ? 'VERIFIED' : (latestExecution.text_output_status || 'PENDING')} · Punches: {latestPunches.targetDatePunches} ({latestPunches.newlyMatched} new / {latestPunches.previouslyProcessed} prior / {latestPunches.unknownUnmatched} unknown)
                   </p>
                 </div>
                 <button
@@ -944,7 +978,7 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                       }}
                     >
                       <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: theme.dot }} />
-                      <span style={{ color: '#fff', fontWeight: 900 }}>{slot.slot_time} HRS</span>
+                      <span style={{ color: '#fff', fontWeight: 900 }}>{formatHhmmAmPm(slot.slot_time)} IST</span>
                       <span style={{ color: theme.color, fontSize: '0.64rem' }}>
                         {slot.status}{slot.consolidated ? ' (CONSOLIDATED)' : ''}
                       </span>
@@ -978,20 +1012,20 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
             </div>
           ) : (
             <div style={{ background: '#0a0a0a', border: '1px solid #222', borderRadius: '2px', overflowX: 'auto', maxHeight: '280px', overflowY: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.72rem' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.67rem' }}>
                 <thead>
-                  <tr style={{ background: '#111', borderBottom: '1px solid #282828', color: '#777', fontSize: '0.6rem', textTransform: 'uppercase', letterSpacing: '0.05em', position: 'sticky', top: 0 }}>
-                    <th style={{ padding: '0.65rem 0.55rem' }}>Date / Slot</th>
-                    <th style={{ padding: '0.65rem 0.55rem' }}>Trigger</th>
-                    <th style={{ padding: '0.65rem 0.55rem' }}>Workflow Stage</th>
-                    <th style={{ padding: '0.65rem 0.55rem' }}>Started</th>
-                    <th style={{ padding: '0.65rem 0.55rem' }}>Completed</th>
-                    <th style={{ padding: '0.65rem 0.55rem' }}>Status</th>
-                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Excel</th>
-                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Combine</th>
-                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Text</th>
-                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Fetched / Pending</th>
-                    <th style={{ padding: '0.65rem 0.55rem', textAlign: 'center' }}>Retries</th>
+                  <tr style={{ background: '#111', borderBottom: '1px solid #282828', color: '#777', fontSize: '0.57rem', textTransform: 'uppercase', letterSpacing: '0.04em', position: 'sticky', top: 0 }}>
+                    <th style={{ padding: '0.5rem 0.38rem' }}>Date / Slot</th>
+                    <th style={{ padding: '0.5rem 0.35rem' }}>Trigger</th>
+                    <th style={{ padding: '0.5rem 0.35rem' }}>Stage</th>
+                    <th style={{ padding: '0.5rem 0.35rem' }}>Started</th>
+                    <th style={{ padding: '0.5rem 0.35rem' }}>Completed</th>
+                    <th style={{ padding: '0.5rem 0.35rem' }}>Status</th>
+                    <th style={{ padding: '0.5rem 0.3rem', textAlign: 'center' }}>Excel</th>
+                    <th style={{ padding: '0.5rem 0.3rem', textAlign: 'center' }}>Combine</th>
+                    <th style={{ padding: '0.5rem 0.3rem', textAlign: 'center' }}>Text</th>
+                    <th style={{ padding: '0.5rem 0.3rem', textAlign: 'center' }}>Fetched</th>
+                    <th style={{ padding: '0.5rem 0.3rem', textAlign: 'center' }}>Retries</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1010,37 +1044,37 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                           cursor: 'pointer',
                         }}
                       >
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', fontWeight: 900, color: '#fff', whiteSpace: 'nowrap' }}>
-                          {exec.target_date} {exec.slot_time_hhmm ? `@ ${exec.slot_time_hhmm}` : ''}
+                        <td style={{ padding: '0.48rem 0.38rem', fontFamily: 'monospace', fontWeight: 900, color: '#fff', whiteSpace: 'nowrap' }}>
+                          {exec.target_date}{exec.slot_time_hhmm ? ` · ${formatHhmmAmPm(exec.slot_time_hhmm)}` : ''}
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', color: '#bbb' }}>
+                        <td style={{ padding: '0.48rem 0.35rem', fontFamily: 'monospace', color: '#bbb', fontSize: '0.64rem' }}>
                           {exec.trigger_source}
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', color: '#9ca3af', fontSize: '0.66rem' }}>
+                        <td style={{ padding: '0.48rem 0.35rem', fontFamily: 'monospace', color: '#9ca3af', fontSize: '0.62rem', wordBreak: 'break-word' }}>
                           {exec.workflow_stage || '-'}
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', color: '#aaa', fontSize: '0.68rem' }}>
-                          {formatIst(exec.started_at)}
+                        <td style={{ padding: '0.48rem 0.35rem', fontFamily: 'monospace', color: '#aaa', fontSize: '0.64rem', whiteSpace: 'nowrap' }} title={formatIst(exec.started_at)}>
+                          {formatTimeOnlyIst(exec.started_at)}
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', color: '#aaa', fontSize: '0.68rem' }}>
-                          {formatIst(exec.completed_at)}
+                        <td style={{ padding: '0.48rem 0.35rem', fontFamily: 'monospace', color: '#aaa', fontSize: '0.64rem', whiteSpace: 'nowrap' }} title={formatIst(exec.completed_at)}>
+                          {formatTimeOnlyIst(exec.completed_at)}
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem' }}>
+                        <td style={{ padding: '0.48rem 0.35rem' }}>
                           <StatusPill status={exec.status} />
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', fontSize: '0.66rem', color: exec.excel_verified === true ? '#4ade80' : exec.excel_verified === false ? '#f87171' : '#777' }}>
-                          {exec.excel_verified === true ? 'VERIFIED' : exec.excel_verified === false ? 'FAILED' : '—'}
+                        <td style={{ padding: '0.48rem 0.3rem', fontFamily: 'monospace', textAlign: 'center', fontSize: '0.62rem', color: exec.excel_verified === true ? '#4ade80' : exec.excel_verified === false ? '#f87171' : '#777' }}>
+                          {exec.excel_verified === true ? 'OK' : exec.excel_verified === false ? 'FAIL' : '—'}
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', fontSize: '0.66rem', color: exec.combine_status === 'COMPLETED' ? '#4ade80' : exec.combine_status === 'FAILED' ? '#f87171' : '#9ca3af' }}>
+                        <td style={{ padding: '0.48rem 0.3rem', fontFamily: 'monospace', textAlign: 'center', fontSize: '0.62rem', color: exec.combine_status === 'COMPLETED' ? '#4ade80' : exec.combine_status === 'FAILED' ? '#f87171' : '#9ca3af' }}>
                           {exec.combine_status || '—'}
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', fontSize: '0.66rem', color: exec.text_output_verified ? '#4ade80' : exec.text_output_status === 'FAILED' ? '#f87171' : '#9ca3af' }}>
-                          {exec.text_output_verified ? 'VERIFIED' : (exec.text_output_status || '—')}
+                        <td style={{ padding: '0.48rem 0.3rem', fontFamily: 'monospace', textAlign: 'center', fontSize: '0.62rem', color: exec.text_output_verified ? '#4ade80' : exec.text_output_status === 'FAILED' ? '#f87171' : '#9ca3af' }} title={exec.text_output_status || ''}>
+                          {exec.text_output_verified ? 'OK' : (exec.text_output_status || '—')}
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', color: '#e5e7eb' }}>
-                          {exec.fetched_count ?? 0} / {exec.pending_count ?? 0}
+                        <td style={{ padding: '0.48rem 0.3rem', fontFamily: 'monospace', textAlign: 'center', color: '#e5e7eb', whiteSpace: 'nowrap' }}>
+                          {exec.fetched_count ?? 0}/{exec.pending_count ?? 0}
                         </td>
-                        <td style={{ padding: '0.62rem 0.55rem', fontFamily: 'monospace', textAlign: 'center', color: '#9ca3af' }}>
+                        <td style={{ padding: '0.48rem 0.3rem', fontFamily: 'monospace', textAlign: 'center', color: '#9ca3af' }}>
                           {exec.retries_used ?? 0}
                         </td>
                       </tr>
@@ -1059,6 +1093,7 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                 <span>COMBINE: <strong style={{ color: selectedExecution.combine_status === 'COMPLETED' ? '#4ade80' : '#d1d5db' }}>{selectedExecution.combine_status || '—'}</strong></span>
                 <span>TEXT FILE: <strong style={{ color: selectedExecution.text_output_verified ? '#4ade80' : '#d1d5db' }}>{selectedExecution.text_output_path || selectedExecution.text_output_status || '—'}</strong></span>
                 <span>RESIDENTS: <strong style={{ color: '#4ade80' }}>{selectedExecution.newly_updated_residents ?? 0} NEW</strong> / {selectedExecution.already_up_to_date_residents ?? 0} UP-TO-DATE</span>
+                <span>PUNCHES: <strong style={{ color: '#60a5fa' }}>{selectedPunches.targetDatePunches}</strong> ({selectedPunches.newlyMatched} NEW / {selectedPunches.previouslyProcessed} PRIOR / {selectedPunches.unknownUnmatched} UNKNOWN / {selectedPunches.ambiguous} AMBIGUOUS)</span>
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.6rem' }}>
