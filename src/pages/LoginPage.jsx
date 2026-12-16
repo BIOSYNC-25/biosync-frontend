@@ -2,14 +2,19 @@ import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../utils/AuthContext';
 import { useHostelAuth } from '../utils/HostelAuthContext';
+import { useHoiAuth } from '../utils/HoiAuthContext';
 import { api } from '../utils/api';
 import { LogIn, Fingerprint, ChevronDown, ArrowLeft } from 'lucide-react';
 
 export default function LoginPage() {
   const location = useLocation();
   const [role, setRole] = useState(
-    location.state?.preferredRole === 'hostel_admin' ? 'hostel_admin' : 'admin'
-  ); // 'admin' | 'department' | 'parent' | 'hostel_admin'
+    location.state?.preferredRole === 'hostel_admin'
+      ? 'hostel_admin'
+      : location.state?.preferredRole === 'hoi'
+        ? 'hoi'
+        : 'admin'
+  ); // 'admin' | 'hostel_admin' | 'hoi' | 'department' | 'parent'
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -17,11 +22,14 @@ export default function LoginPage() {
   
   const { login } = useAuth();
   const hostelAuth = useHostelAuth();
+  const hoiAuth = useHoiAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
     if (location.state?.preferredRole === 'hostel_admin') {
       setRole('hostel_admin');
+    } else if (location.state?.preferredRole === 'hoi') {
+      setRole('hoi');
     }
   }, [location.state]);
 
@@ -29,6 +37,21 @@ export default function LoginPage() {
     e.preventDefault();
     setError('');
     setLoading(true);
+
+    if (role === 'hoi') {
+      try {
+        await hoiAuth.login(username.trim(), password);
+        setPassword('');
+        const nextPath = location.state?.from?.pathname;
+        navigate(nextPath && nextPath.startsWith('/hoi') ? nextPath : '/hoi', { replace: true });
+      } catch (err) {
+        setPassword('');
+        setError(err?.message || 'HOI authentication failed.');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
 
     if (role === 'hostel_admin') {
       try {
@@ -203,7 +226,7 @@ export default function LoginPage() {
         </div>
 
         <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-          {(error || (role === 'hostel_admin' && hostelAuth.sessionNotice)) && (
+          {(error || (role === 'hostel_admin' && hostelAuth.sessionNotice) || (role === 'hoi' && hoiAuth.sessionNotice)) && (
             <div style={{ 
               padding: '0.75rem', 
               background: '#2a0000', 
@@ -214,7 +237,7 @@ export default function LoginPage() {
               textTransform: 'uppercase',
               letterSpacing: '0.05em'
             }}>
-              {error || hostelAuth.sessionNotice}
+              {error || (role === 'hostel_admin' ? hostelAuth.sessionNotice : hoiAuth.sessionNotice)}
             </div>
           )}
           
@@ -237,11 +260,24 @@ export default function LoginPage() {
               >
                 <option value="admin">System Administrator</option>
                 <option value="hostel_admin">Hostel Management Administrator</option>
+                <option value="hoi">Head of the Institution (HOI)</option>
                 <option value="department">Departmental User</option>
                 <option value="parent">Parental User</option>
               </select>
               <ChevronDown size={16} style={{ position: 'absolute', right: '12px', top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none', color: '#666' }} />
             </div>
+            {role === 'hoi' && (
+              <div style={{ marginTop: '0.4rem', fontSize: '0.7rem', color: '#888' }}>
+                Direct route available at{' '}
+                <button
+                  type="button"
+                  onClick={() => navigate('/hoi/login')}
+                  style={{ background: 'none', border: 'none', color: '#60a5fa', cursor: 'pointer', padding: 0, fontSize: '0.7rem', fontWeight: 700 }}
+                >
+                  /hoi/login
+                </button>
+              </div>
+            )}
           </div>
 
           <div>

@@ -3,6 +3,22 @@ import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-route
 import { AuthProvider, useAuth } from './utils/AuthContext';
 import { HostelAuthProvider } from './utils/HostelAuthContext';
 import { HostelRealtimeProvider } from './utils/HostelRealtimeContext';
+import { HoiAuthProvider } from './utils/HoiAuthContext';
+import HoiDashboardLayout from './components/hoi/HoiDashboardLayout';
+import HoiLoginPage from './pages/hoi/HoiLoginPage';
+import HoiOverviewPage from './pages/hoi/HoiOverviewPage';
+import HoiAcademicPage from './pages/hoi/HoiAcademicPage';
+import HoiHostelPage from './pages/hoi/HoiHostelPage';
+import HoiStudentsPage from './pages/hoi/HoiStudentsPage';
+import HoiDepartmentPerformancePage from './pages/hoi/HoiDepartmentPerformancePage';
+import HoiWatchlistPage from './pages/hoi/HoiWatchlistPage';
+import HoiDeviceIntelligencePage from './pages/hoi/HoiDeviceIntelligencePage';
+import HoiAlertsPage from './pages/hoi/HoiAlertsPage';
+import HoiReportsPage from './pages/hoi/HoiReportsPage';
+import HoiObservationsPage from './pages/hoi/HoiObservationsPage';
+import HoiCalendarPage from './pages/hoi/HoiCalendarPage';
+import HoiSystemHealthPage from './pages/hoi/HoiSystemHealthPage';
+import HoiProfileSettingsPage from './pages/hoi/HoiProfileSettingsPage';
 import HostelDashboardLayout from './components/HostelDashboardLayout';
 import HostelOverviewPage from './pages/hostel/HostelOverviewPage';
 import HostelSyncPage from './pages/hostel/HostelSyncPage';
@@ -79,8 +95,10 @@ function App() {
     <BrowserRouter>
       <AuthProvider>
         <HostelAuthProvider>
+        <HoiAuthProvider>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
+          <Route path="/hoi/login" element={<HoiLoginPage />} />
           
           {/* Protected Admin Dashboard Routes */}
           <Route path="/" element={<DashboardLayoutWrapper />}>
@@ -140,7 +158,26 @@ function App() {
             <Route path="backups" element={<HostelBackupsPage />} />
           </Route>
 
+          {/* Protected Head of the Institution (HOI) Control Panel Routes */}
+          <Route path="/hoi" element={<HoiDashboardLayout />}>
+            <Route index element={<HoiOverviewPage />} />
+            <Route path="academic" element={<HoiAcademicPage />} />
+            <Route path="hostel" element={<HoiHostelPage />} />
+            <Route path="students" element={<HoiStudentsPage />} />
+            <Route path="students/:empCode" element={<HoiStudentsPage />} />
+            <Route path="departments" element={<HoiDepartmentPerformancePage />} />
+            <Route path="watchlist" element={<HoiWatchlistPage />} />
+            <Route path="devices" element={<HoiDeviceIntelligencePage />} />
+            <Route path="alerts" element={<HoiAlertsPage />} />
+            <Route path="reports" element={<HoiReportsPage />} />
+            <Route path="observations" element={<HoiObservationsPage />} />
+            <Route path="calendar" element={<HoiCalendarPage />} />
+            <Route path="system-health" element={<HoiSystemHealthPage />} />
+            <Route path="settings" element={<HoiProfileSettingsPage />} />
+          </Route>
+
         </Routes>
+        </HoiAuthProvider>
         </HostelAuthProvider>
       </AuthProvider>
     </BrowserRouter>
