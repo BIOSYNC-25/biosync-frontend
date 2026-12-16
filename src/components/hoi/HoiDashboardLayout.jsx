@@ -2,7 +2,6 @@ import React, { Component, useEffect, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
-  Bell,
   Calendar,
   LogOut,
   Menu,
@@ -13,7 +12,7 @@ import {
 import HoiSidebar, { HOI_NAV_ITEMS } from './HoiSidebar';
 import { useHoiAuth } from '../../utils/HoiAuthContext';
 import { DATE_RANGE_PRESETS, formatIstTimestamp } from '../../utils/hoiAnalyticsUtils';
-import { HoiBadge, HoiSeverityBadge } from './HoiShared';
+import { HoiBadge } from './HoiShared';
 
 class HoiRouteErrorBoundary extends Component {
   constructor(props) {
@@ -49,11 +48,11 @@ export default function HoiDashboardLayout() {
     user,
     academicConnection,
     hostelConnection,
-    academicApi,
     dateRange,
     setDateRange,
     triggerGlobalRefresh,
     lastVerifiedSyncIst,
+    liveSyncState,
     logout,
   } = useHoiAuth();
 
@@ -61,26 +60,6 @@ export default function HoiDashboardLayout() {
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [notifOpen, setNotifOpen] = useState(false);
-  const [alertsPreview, setAlertsPreview] = useState({ total: 0, items: [] });
-
-  useEffect(() => {
-    if (!isAuthenticated) return undefined;
-    let active = true;
-    const loadAlerts = async () => {
-      try {
-        const res = await academicApi.get('/api/hoi/v1/alerts?page=1&page_size=5');
-        if (!active || !res) return;
-        const sc = res.state_counts || {};
-        const openCount = (sc.new || 0) + (sc.reopened || 0) + (sc.acknowledged || 0) + (sc.under_review || 0);
-        setAlertsPreview({ total: openCount, items: (res.alerts || []).filter((a) => a.state !== 'resolved').slice(0, 5) });
-      } catch {
-        // Non-blocking notification preview
-      }
-    };
-    loadAlerts();
-    return () => { active = false; };
-  }, [isAuthenticated, academicApi, location.pathname]);
 
   if (!isAuthenticated || user?.role !== 'hoi') {
     return <Navigate to="/hoi/login" replace state={{ from: location }} />;
@@ -203,55 +182,36 @@ export default function HoiDashboardLayout() {
               <span>Refresh</span>
             </button>
 
-            {/* Notification Centre */}
-            <div style={{ position: 'relative' }}>
-              <button
-                type="button"
-                className="hoi-btn-secondary"
-                aria-label="Notification Centre"
-                onClick={() => setNotifOpen((o) => !o)}
-              >
-                <Bell size={13} />
-                <span>Alerts ({alertsPreview.total})</span>
-              </button>
-              {notifOpen && (
-                <div className="hoi-popover" role="dialog" aria-label="Active institutional alerts">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.55rem', paddingBottom: '0.45rem', borderBottom: '1px solid #252525' }}>
-                    <strong style={{ fontSize: '0.74rem', letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-                      Active Alerts ({alertsPreview.total})
-                    </strong>
-                    <button
-                      type="button"
-                      className="hoi-link-btn"
-                      onClick={() => { setNotifOpen(false); navigate('/hoi/alerts'); }}
-                    >
-                      View All
-                    </button>
-                  </div>
-                  {alertsPreview.items.length === 0 ? (
-                    <div style={{ fontSize: '0.75rem', color: '#888', padding: '0.5rem 0' }}>
-                      No unresolved alerts in current snapshot.
-                    </div>
-                  ) : (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                      {alertsPreview.items.map((a) => (
-                        <div
-                          key={a.alert_id}
-                          onClick={() => { setNotifOpen(false); navigate('/hoi/alerts'); }}
-                          style={{ padding: '0.45rem 0.55rem', background: '#111', border: '1px solid #242424', borderRadius: '3px', cursor: 'pointer' }}
-                        >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem', marginBottom: '0.2rem' }}>
-                            <HoiSeverityBadge severity={a.severity} />
-                            <span style={{ fontSize: '0.65rem', color: '#777' }}>{a.state.toUpperCase()}</span>
-                          </div>
-                          <div style={{ fontSize: '0.75rem', color: '#e5e5e5', fontWeight: 600 }}>{a.title}</div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
+            <span
+              title={`Live Auto-Sync: ${liveSyncState?.mode || 'sse'}`}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '0.3rem',
+                fontSize: '0.67rem',
+                fontWeight: 700,
+                padding: '0.25rem 0.5rem',
+                borderRadius: '3px',
+                border: '1px solid #262626',
+                background: '#111',
+                color:
+                  liveSyncState?.isUpdating ? '#60a5fa' :
+                  liveSyncState?.mode === 'paused' || liveSyncState?.mode === 'disabled' ? '#9ca3af' :
+                  liveSyncState?.mode === 'offline' ? '#f87171' : '#4ade80',
+                letterSpacing: '0.04em',
+                textTransform: 'uppercase',
+              }}
+            >
+              {liveSyncState?.isUpdating
+                ? 'Syncing...'
+                : liveSyncState?.mode === 'paused'
+                ? 'Sync Paused'
+                : liveSyncState?.mode === 'disabled'
+                ? 'Manual Sync'
+                : liveSyncState?.mode === 'offline'
+                ? 'Sync Reconnecting'
+                : 'Auto-Sync Live'}
+            </span>
 
             <button
               type="button"
@@ -423,6 +383,21 @@ const HOI_LAYOUT_CSS = `
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
     gap: 0.8rem;
+  }
+  .hoi-kpi-grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.85rem;
+  }
+  @media (max-width: 1180px) {
+    .hoi-kpi-grid-4 {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 640px) {
+    .hoi-kpi-grid-4 {
+      grid-template-columns: 1fr;
+    }
   }
   .hoi-grid-2 {
     display: grid;

@@ -12,7 +12,7 @@ import {
 } from '../../components/hoi/HoiShared';
 
 export default function HoiDepartmentPerformancePage() {
-  const { academicApi, dateRange, refreshNonce } = useHoiAuth();
+  const { academicApi, dateRange, refreshNonce, attendanceSyncNonce } = useHoiAuth();
   const [deptsData, setDeptsData] = useState(null);
   const [heatmap, setHeatmap] = useState(null);
   const [sortBy, setSortBy] = useState('id');
@@ -20,9 +20,10 @@ export default function HoiDepartmentPerformancePage() {
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const lastAttRef = React.useRef(attendanceSyncNonce);
 
-  const loadData = useCallback(async ({ signal } = {}) => {
-    setLoading(true);
+  const loadData = useCallback(async ({ signal, silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const qs = buildDateQueryParams(dateRange).toString();
@@ -30,20 +31,23 @@ export default function HoiDepartmentPerformancePage() {
         academicApi.get(`/api/hoi/v1/departments?${qs}`, { signal }),
         academicApi.get(`/api/hoi/v1/attendance/heatmap?${qs}`, { signal }),
       ]);
+      if (signal?.aborted) return;
       setDeptsData(dRes);
       setHeatmap(hRes);
     } catch (err) {
       if (err?.name !== 'AbortError') setError(err);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [academicApi, dateRange]);
 
   useEffect(() => {
     const controller = new AbortController();
-    loadData({ signal: controller.signal });
+    const isAutoOnly = lastAttRef.current !== attendanceSyncNonce;
+    lastAttRef.current = attendanceSyncNonce;
+    loadData({ signal: controller.signal, silent: isAutoOnly && Boolean(deptsData) });
     return () => controller.abort();
-  }, [loadData, refreshNonce]);
+  }, [loadData, refreshNonce, attendanceSyncNonce]);
 
   if (loading && !deptsData) return <HoiLoadingState label="Loading Department Performance Intelligence..." />;
 
@@ -78,18 +82,14 @@ export default function HoiDepartmentPerformancePage() {
       <HoiErrorBanner error={error} onRetry={() => loadData()} />
       <HoiConfidenceBanner confidence={deptsData?.confidence} />
 
-      <div style={{ padding: '0.6rem 0.9rem', background: '#121212', border: '1px solid #262626', borderRadius: '4px', fontSize: '0.74rem', color: '#aaa' }}>
-        Note: Department comparisons measure recorded/verified biometric attendance coverage only against the configured analytics target ({deptsData?.target_pct ?? 80}%), not academic quality.
-      </div>
-
-      <HoiCard title="Department Attendance Comparison (%)">
+      <HoiCard title="Department Attendance Comparison (%)" subtitle="Recorded attendance % compared against the preceding equivalent period">
         <HoiBarChart
           labels={depts.map((d) => d.id)}
           datasets={[
             {
               label: 'Current Period %',
               data: depts.map((d) => d.recorded_attendance_pct ?? 0),
-              backgroundColor: depts.map((d) => (d.below_target ? '#fbbf24' : '#4ade80')),
+              backgroundColor: '#60a5fa',
             },
             {
               label: 'Previous Period %',
@@ -121,11 +121,11 @@ export default function HoiDepartmentPerformancePage() {
                   <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('id')}>Department</th>
                   <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('active_students')}>Population</th>
                   <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('recorded_attendance_pct')}>Rec. %</th>
+                  <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('verified_attendance_pct')}>Ver. % (Subset)</th>
+                  <th>Ver. Cov %</th>
                   <th>Prev %</th>
                   <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('delta_pct')}>Change</th>
                   <th>Pending Ver.</th>
-                  <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('students_below_threshold')}>Low Att.</th>
-                  <th style={{ cursor: 'pointer' }} onClick={() => toggleSort('consecutive_absence_students')}>Consec ≥3</th>
                   <th>Device Cov %</th>
                   <th>Confidence</th>
                 </tr>
@@ -135,16 +135,16 @@ export default function HoiDepartmentPerformancePage() {
                   <tr key={d.id}>
                     <td><strong>{d.id}</strong></td>
                     <td>{d.active_students}</td>
-                    <td style={{ color: d.below_target ? '#fbbf24' : '#4ade80', fontWeight: 700 }}>
+                    <td style={{ color: '#e5e5e5', fontWeight: 700 }}>
                       {formatPct(d.recorded_attendance_pct)}
                     </td>
+                    <td>{formatPct(d.verified_attendance_pct, '—')}</td>
+                    <td>{formatPct(d.verification_coverage_pct, '—')}</td>
                     <td>{formatPct(d.previous_period_pct, '—')}</td>
                     <td style={{ color: d.delta_pct > 0 ? '#4ade80' : d.delta_pct < 0 ? '#f87171' : '#888' }}>
                       {d.delta_pct !== null && d.delta_pct !== undefined ? `${d.delta_pct > 0 ? '+' : ''}${d.delta_pct}%` : '—'}
                     </td>
                     <td>{d.pending_verification}</td>
-                    <td>{d.students_below_threshold}</td>
-                    <td>{d.consecutive_absence_students}</td>
                     <td>{formatPct(d.device_coverage_pct, 'N/A')}</td>
                     <td><HoiConfidenceBadge status={d.confidence_label} /></td>
                   </tr>

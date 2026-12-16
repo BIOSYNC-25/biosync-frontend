@@ -12,12 +12,8 @@ const HoiAcademicPage = lazy(() => import('./pages/hoi/HoiAcademicPage'));
 const HoiHostelPage = lazy(() => import('./pages/hoi/HoiHostelPage'));
 const HoiStudentsPage = lazy(() => import('./pages/hoi/HoiStudentsPage'));
 const HoiDepartmentPerformancePage = lazy(() => import('./pages/hoi/HoiDepartmentPerformancePage'));
-const HoiWatchlistPage = lazy(() => import('./pages/hoi/HoiWatchlistPage'));
 const HoiDeviceIntelligencePage = lazy(() => import('./pages/hoi/HoiDeviceIntelligencePage'));
-const HoiAlertsPage = lazy(() => import('./pages/hoi/HoiAlertsPage'));
 const HoiReportsPage = lazy(() => import('./pages/hoi/HoiReportsPage'));
-const HoiObservationsPage = lazy(() => import('./pages/hoi/HoiObservationsPage'));
-const HoiCalendarPage = lazy(() => import('./pages/hoi/HoiCalendarPage'));
 const HoiSystemHealthPage = lazy(() => import('./pages/hoi/HoiSystemHealthPage'));
 const HoiProfileSettingsPage = lazy(() => import('./pages/hoi/HoiProfileSettingsPage'));
 
@@ -207,14 +203,15 @@ function App() {
             <Route path="students" element={<HoiStudentsPage />} />
             <Route path="students/:empCode" element={<HoiStudentsPage />} />
             <Route path="departments" element={<HoiDepartmentPerformancePage />} />
-            <Route path="watchlist" element={<HoiWatchlistPage />} />
+            <Route path="watchlist" element={<Navigate to="/hoi" replace />} />
             <Route path="devices" element={<HoiDeviceIntelligencePage />} />
-            <Route path="alerts" element={<HoiAlertsPage />} />
+            <Route path="alerts" element={<Navigate to="/hoi" replace />} />
             <Route path="reports" element={<HoiReportsPage />} />
-            <Route path="observations" element={<HoiObservationsPage />} />
-            <Route path="calendar" element={<HoiCalendarPage />} />
+            <Route path="observations" element={<Navigate to="/hoi" replace />} />
+            <Route path="calendar" element={<Navigate to="/hoi" replace />} />
             <Route path="system-health" element={<HoiSystemHealthPage />} />
             <Route path="settings" element={<HoiProfileSettingsPage />} />
+            <Route path="*" element={<Navigate to="/hoi" replace />} />
           </Route>
 
         </Routes>

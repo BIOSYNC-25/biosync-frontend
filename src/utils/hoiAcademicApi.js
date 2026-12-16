@@ -156,9 +156,6 @@ export function createHoiAcademicApiClient({ getToken, refreshSession, onSession
       }
       if (method !== 'GET') {
         invalidatePrefixes([
-          '/api/hoi/v1/alerts',
-          '/api/hoi/v1/observations',
-          '/api/hoi/v1/calendar',
           '/api/hoi/v1/preferences',
           '/api/hoi/v1/profile',
           '/api/hoi/v1/auth/sessions',
@@ -176,24 +173,71 @@ export function createHoiAcademicApiClient({ getToken, refreshSession, onSession
     }
   };
 
+  const withCallerAbort = (promise, extSig) => {
+    if (!extSig) return promise;
+    if (extSig.aborted) {
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+      extSig.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (val) => {
+          extSig.removeEventListener('abort', onAbort);
+          resolve(val);
+        },
+        (err) => {
+          extSig.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
+  };
+
   const get = async (endpoint, options = {}) => {
     const token = typeof getToken === 'function' ? getToken() : null;
     const dedupKey = `${endpoint}||${token ? token.slice(-16) : 'anon'}||${options.bypassEtag ? '1' : '0'}`;
+    let promise;
     if (!options.skipDedupe && inFlightGets.has(dedupKey)) {
-      const res = await inFlightGets.get(dedupKey);
-      return options.returnMeta ? res : res.data;
-    }
-    const promise = requestRaw(endpoint, { ...options, method: 'GET' }).finally(() => {
-      if (inFlightGets.get(dedupKey) === promise) {
-        inFlightGets.delete(dedupKey);
+      promise = inFlightGets.get(dedupKey);
+    } else {
+      const sharedOpts = options.skipDedupe ? options : { ...options, signal: undefined };
+      promise = requestRaw(endpoint, { ...sharedOpts, method: 'GET' }).finally(() => {
+        if (inFlightGets.get(dedupKey) === promise) {
+          inFlightGets.delete(dedupKey);
+        }
+      });
+      if (!options.skipDedupe) {
+        inFlightGets.set(dedupKey, promise);
       }
-    });
-    if (!options.skipDedupe) {
-      inFlightGets.set(dedupKey, promise);
     }
-    const res = await promise;
+    const res = await withCallerAbort(promise, options.signal);
     return options.returnMeta ? res : res.data;
   };
+
+  function invalidateAttendanceCaches() {
+    invalidatePrefixes([
+      '/api/hoi/v1/overview',
+      '/api/hoi/v1/departments',
+      '/api/hoi/v1/academic-years',
+      '/api/hoi/v1/classes',
+      '/api/hoi/v1/students',
+      '/api/hoi/v1/attendance',
+      '/api/hoi/v1/data-confidence',
+      '/api/hoi/v1/system/health',
+      '/api/hoi/v1/reports/jobs',
+    ]);
+  }
+
+  function invalidateTelemetryCaches() {
+    invalidatePrefixes([
+      '/api/hoi/v1/overview',
+      '/api/hoi/v1/devices',
+      '/api/hoi/v1/automation',
+      '/api/hoi/v1/system/health',
+      '/api/hoi/v1/data-confidence',
+    ]);
+  }
 
   const post = async (endpoint, data, options = {}) => {
     const res = await requestRaw(endpoint, {
@@ -231,5 +275,16 @@ export function createHoiAcademicApiClient({ getToken, refreshSession, onSession
     return requestRaw(endpoint, { ...options, method: 'GET', responseType: 'blob', bypassEtag: true });
   };
 
-  return { get, post, patch, put, del, downloadBlob, clearCache, invalidatePrefixes };
+  return {
+    get,
+    post,
+    patch,
+    put,
+    del,
+    downloadBlob,
+    clearCache,
+    invalidatePrefixes,
+    invalidateAttendanceCaches,
+    invalidateTelemetryCaches,
+  };
 }

@@ -17,7 +17,7 @@ import {
 } from '../../components/hoi/HoiShared';
 
 export default function HoiAcademicPage() {
-  const { academicApi, dateRange, refreshNonce } = useHoiAuth();
+  const { academicApi, dateRange, refreshNonce, attendanceSyncNonce } = useHoiAuth();
   const navigate = useNavigate();
 
   const [tab, setTab] = useState('overview'); // overview | departments | years | classes
@@ -41,9 +41,10 @@ export default function HoiAcademicPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [exportMsg, setExportMsg] = useState('');
+  const lastAttRef = React.useRef(attendanceSyncNonce);
 
-  const loadTab = useCallback(async ({ signal } = {}) => {
-    setLoading(true);
+  const loadTab = useCallback(async ({ signal, silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const qs = buildDateQueryParams(dateRange);
@@ -52,13 +53,16 @@ export default function HoiAcademicPage() {
           academicApi.get(`/api/hoi/v1/overview?${qs.toString()}`, { signal }),
           academicApi.get(`/api/hoi/v1/attendance/trends?granularity=${granularity}&${qs.toString()}`, { signal }),
         ]);
+        if (signal?.aborted) return;
         setOverview(ov);
         setTrends(tr);
       } else if (tab === 'departments') {
         const res = await academicApi.get(`/api/hoi/v1/departments?${qs.toString()}`, { signal });
+        if (signal?.aborted) return;
         setDeptsData(res);
       } else if (tab === 'years') {
         const res = await academicApi.get(`/api/hoi/v1/academic-years?${qs.toString()}`, { signal });
+        if (signal?.aborted) return;
         setYearsData(res);
       } else if (tab === 'classes') {
         const cqs = new URLSearchParams(qs);
@@ -68,25 +72,22 @@ export default function HoiAcademicPage() {
         if (classDept) cqs.set('department', classDept);
         if (classYear) cqs.set('year', classYear);
         const res = await academicApi.get(`/api/hoi/v1/classes?${cqs.toString()}`, { signal });
+        if (signal?.aborted) return;
         setClassesData(res);
       }
     } catch (err) {
       if (err?.name !== 'AbortError') setError(err);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [academicApi, dateRange, tab, granularity, classPage, classSearch, classDept, classYear]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    loadTab({ signal: controller.signal });
-    return () => controller.abort();
-  }, [loadTab, refreshNonce]);
-
-  const openDepartment = async (deptId) => {
+  const openDepartment = useCallback(async (deptId, { silent = false } = {}) => {
     setSelectedDept(deptId);
-    setDeptDetail(null);
-    setLoading(true);
+    if (!silent) {
+      setDeptDetail(null);
+      setLoading(true);
+    }
     try {
       const qs = buildDateQueryParams(dateRange).toString();
       const det = await academicApi.get(`/api/hoi/v1/departments/${encodeURIComponent(deptId)}?${qs}`);
@@ -96,12 +97,14 @@ export default function HoiAcademicPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [academicApi, dateRange]);
 
-  const openClass = async (classId, searchOverride = studentSearch) => {
+  const openClass = useCallback(async (classId, searchOverride = studentSearch, { silent = false } = {}) => {
     setSelectedClass(classId);
-    setClassDetail(null);
-    setLoading(true);
+    if (!silent) {
+      setClassDetail(null);
+      setLoading(true);
+    }
     try {
       const qs = buildDateQueryParams(dateRange);
       qs.set('page', '1');
@@ -114,7 +117,30 @@ export default function HoiAcademicPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [academicApi, dateRange, studentSearch]);
+
+  // Load main tabs cleanly when not drilled into a specific department or class
+  useEffect(() => {
+    if (selectedClass || selectedDept) return undefined;
+    const controller = new AbortController();
+    const isAutoOnly = lastAttRef.current !== attendanceSyncNonce;
+    lastAttRef.current = attendanceSyncNonce;
+    loadTab({ signal: controller.signal, silent: isAutoOnly && Boolean(overview || deptsData || yearsData || classesData) });
+    return () => controller.abort();
+  }, [loadTab, refreshNonce, attendanceSyncNonce, selectedClass, selectedDept]);
+
+  // Silent live-sync updates when drilled down into a department or class
+  const drillSyncRef = React.useRef({ att: attendanceSyncNonce, ref: refreshNonce });
+  useEffect(() => {
+    if (drillSyncRef.current.att === attendanceSyncNonce && drillSyncRef.current.ref === refreshNonce) return;
+    const silent = drillSyncRef.current.att !== attendanceSyncNonce && drillSyncRef.current.ref === refreshNonce;
+    drillSyncRef.current = { att: attendanceSyncNonce, ref: refreshNonce };
+    if (selectedClass) {
+      openClass(selectedClass, studentSearch, { silent });
+    } else if (selectedDept) {
+      openDepartment(selectedDept, { silent });
+    }
+  }, [attendanceSyncNonce, refreshNonce, selectedClass, selectedDept, studentSearch, openClass, openDepartment]);
 
   const exportClassReport = async (classId, fmt) => {
     setExportMsg(`Generating ${fmt.toUpperCase()} report for ${classId}...`);
@@ -167,8 +193,8 @@ export default function HoiAcademicPage() {
             <div className="hoi-kpi-grid">
               <HoiKpiCard label="Class Sheet" value={cs.id} subtext={`${cs.department} · ${cs.year_label}`} />
               <HoiKpiCard label="Enrolled Students" value={formatNumber(cs.active_students)} />
-              <HoiKpiCard label="Recorded Attendance" value={formatPct(cs.recorded_attendance_pct)} tone="info" />
-              <HoiKpiCard label="Low Attendance / Consec." value={`${classDetail.low_attendance_count} / ${classDetail.consecutive_absence_count}`} tone="warning" />
+              <HoiKpiCard label="Recorded Attendance" value={formatPct(cs.recorded_attendance_pct)} tone="info" subtext={`${formatNumber(cs.recorded_present)} / ${formatNumber(cs.expected_student_days)} student-days`} />
+              <HoiKpiCard label="Verified / Pending" value={cs.verified_attendance_pct !== null && cs.verified_attendance_pct !== undefined ? formatPct(cs.verified_attendance_pct) : 'UNAVAILABLE'} subtext={`${formatNumber(cs.pending_verification)} pending verification`} tone={cs.pending_verification > 0 ? 'warning' : 'success'} />
             </div>
 
             <div className="hoi-grid-2">
@@ -268,7 +294,7 @@ export default function HoiAcademicPage() {
             <div className="hoi-kpi-grid">
               <HoiKpiCard label="Department" value={dep.id} subtext={`${dep.sheet_count} class worksheets`} />
               <HoiKpiCard label="Active Students" value={formatNumber(dep.active_students)} />
-              <HoiKpiCard label="Recorded Attendance" value={formatPct(dep.recorded_attendance_pct)} tone={dep.below_target ? 'warning' : 'success'} />
+              <HoiKpiCard label="Recorded Attendance" value={formatPct(dep.recorded_attendance_pct)} tone="info" subtext={`${formatNumber(dep.recorded_present)} / ${formatNumber(dep.expected_student_days)}`} />
               <HoiKpiCard label="Pending Verification" value={formatNumber(dep.pending_verification)} tone={dep.pending_verification > 0 ? 'warning' : 'default'} />
             </div>
             <HoiCard title="Department Trend">
@@ -371,9 +397,9 @@ export default function HoiAcademicPage() {
                       <th>Rec. Present</th>
                       <th>Pending Ver.</th>
                       <th>Rec. %</th>
+                      <th>Ver. % (Sub)</th>
+                      <th>Ver. Cov %</th>
                       <th>Prev Period</th>
-                      <th>Below Warn</th>
-                      <th>Consec ≥3</th>
                       <th>Confidence</th>
                     </tr>
                   </thead>
@@ -386,9 +412,9 @@ export default function HoiAcademicPage() {
                         <td>{d.recorded_present}</td>
                         <td>{d.pending_verification}</td>
                         <td>{formatPct(d.recorded_attendance_pct)}</td>
+                        <td>{d.verified_attendance_pct !== null && d.verified_attendance_pct !== undefined ? formatPct(d.verified_attendance_pct) : '—'}</td>
+                        <td>{d.verification_coverage_pct !== null && d.verification_coverage_pct !== undefined ? formatPct(d.verification_coverage_pct) : '—'}</td>
                         <td>{d.delta_pct !== null && d.delta_pct !== undefined ? `${d.delta_pct > 0 ? '+' : ''}${d.delta_pct}%` : '—'}</td>
-                        <td>{d.students_below_threshold}</td>
-                        <td>{d.consecutive_absence_students}</td>
                         <td><HoiConfidenceBadge status={d.confidence_label} /></td>
                       </tr>
                     ))}

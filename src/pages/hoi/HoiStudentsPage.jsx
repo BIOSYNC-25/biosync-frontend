@@ -18,7 +18,7 @@ import {
 export default function HoiStudentsPage() {
   const { empCode } = useParams();
   const navigate = useNavigate();
-  const { academicApi, dateRange, refreshNonce } = useHoiAuth();
+  const { academicApi, dateRange, refreshNonce, attendanceSyncNonce } = useHoiAuth();
 
   const [search, setSearch] = useState('');
   const [department, setDepartment] = useState('');
@@ -29,6 +29,7 @@ export default function HoiStudentsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [exportMsg, setExportMsg] = useState('');
+  const lastAttRef = React.useRef(attendanceSyncNonce);
 
   // Cross-system identity review form
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -36,8 +37,8 @@ export default function HoiStudentsPage() {
   const [regNoInput, setRegNoInput] = useState('');
   const [reviewNote, setReviewNote] = useState('');
 
-  const loadList = useCallback(async ({ signal } = {}) => {
-    setLoading(true);
+  const loadList = useCallback(async ({ signal, silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const qs = buildDateQueryParams(dateRange);
@@ -47,39 +48,43 @@ export default function HoiStudentsPage() {
       if (department) qs.set('department', department);
       if (year) qs.set('year', year);
       const res = await academicApi.get(`/api/hoi/v1/students?${qs.toString()}`, { signal });
+      if (signal?.aborted) return;
       setListData(res);
     } catch (err) {
       if (err?.name !== 'AbortError') setError(err);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [academicApi, dateRange, page, search, department, year]);
 
-  const loadDetail = useCallback(async (code, { signal } = {}) => {
-    setLoading(true);
+  const loadDetail = useCallback(async (code, { signal, silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const dr = dateRange.preset === 'today' ? { preset: 'current_month' } : dateRange;
       const qs = buildDateQueryParams(dr).toString();
       const res = await academicApi.get(`/api/hoi/v1/students/${encodeURIComponent(code)}?${qs}`, { signal });
+      if (signal?.aborted) return;
       setDetail(res);
     } catch (err) {
       if (err?.name !== 'AbortError') setError(err);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [academicApi, dateRange]);
 
   useEffect(() => {
     const controller = new AbortController();
+    const isAutoOnly = lastAttRef.current !== attendanceSyncNonce;
+    lastAttRef.current = attendanceSyncNonce;
     if (empCode) {
-      loadDetail(empCode, { signal: controller.signal });
+      loadDetail(empCode, { signal: controller.signal, silent: isAutoOnly && Boolean(detail) });
     } else {
       setDetail(null);
-      loadList({ signal: controller.signal });
+      loadList({ signal: controller.signal, silent: isAutoOnly && Boolean(listData) });
     }
     return () => controller.abort();
-  }, [empCode, loadDetail, loadList, refreshNonce]);
+  }, [empCode, loadDetail, loadList, refreshNonce, attendanceSyncNonce]);
 
   const exportStudent = async (fmt) => {
     setExportMsg(`Generating ${fmt.toUpperCase()}...`);
@@ -172,11 +177,11 @@ export default function HoiStudentsPage() {
                 </div>
               )}
 
-              <div className="hoi-kpi-grid">
-                <HoiKpiCard label="Recorded Attendance %" value={formatPct(st.recorded_attendance_pct)} tone="info" subtext={`${st.recorded_present_days} / ${st.expected_days} days`} />
-                <HoiKpiCard label="Verified Present / Absent" value={`${st.verified_present_days} / ${st.verified_absent_days}`} subtext={`Pending: ${st.pending_days} · Leave: ${st.approved_leave_days}`} tone="success" />
-                <HoiKpiCard label="Current / Max Streak" value={`${st.current_consecutive_absence_streak} / ${st.max_consecutive_absence_streak}`} subtext="Consecutive not-present days" tone={st.current_consecutive_absence_streak >= 3 ? 'danger' : 'default'} />
-                <HoiKpiCard label="Eligibility Target (75%)" value={detail.eligibility?.additional_consecutive_present_needed ?? '—'} subtext={detail.eligibility?.note || 'Advisory calculation'} tone="warning" />
+              <div className="hoi-kpi-grid-4">
+                <HoiKpiCard label="Recorded Attendance %" value={formatPct(st.recorded_attendance_pct)} tone="info" subtext={`${st.recorded_present_days} / ${st.expected_days} expected days`} />
+                <HoiKpiCard label="Verified Attendance % (Subset)" value={st.verified_attendance_pct !== null && st.verified_attendance_pct !== undefined ? formatPct(st.verified_attendance_pct) : 'UNAVAILABLE'} subtext={`Confirmed Absent: ${st.verified_absent_days ?? 0}`} tone="success" />
+                <HoiKpiCard label="Pending Verification Days" value={st.pending_days ?? 0} subtext="Offline/incomplete device coverage" tone={(st.pending_days || 0) > 0 ? 'warning' : 'default'} />
+                <HoiKpiCard label="Current / Max Streak" value={`${st.current_consecutive_absence_streak} / ${st.max_consecutive_absence_streak}`} subtext="Consecutive not-present days" tone={st.current_consecutive_absence_streak >= 3 ? 'warning' : 'default'} />
               </div>
 
               <div style={{ fontSize: '0.75rem', color: '#9a9a9a' }}>
@@ -186,32 +191,12 @@ export default function HoiStudentsPage() {
               </div>
             </HoiCard>
 
-            <div className="hoi-grid-2">
-              <HoiCard title="Monthly Attendance History">
-                <HoiLineChart
-                  labels={(detail.monthly_history || []).map((m) => m.month)}
-                  datasets={[{ label: 'Monthly Recorded %', data: (detail.monthly_history || []).map((m) => m.recorded_attendance_pct), borderColor: '#4ade80', fill: false }]}
-                />
-              </HoiCard>
-
-              <HoiCard title="Management Observations">
-                {!detail.observations?.length ? (
-                  <HoiEmptyState title="No Student Observations" message="Create observations from the Management Observations module." />
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                    {detail.observations.map((o) => (
-                      <div key={o.observation_id} style={{ padding: '0.65rem', background: '#101010', border: '1px solid #262626', borderRadius: '3px' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.74rem', fontWeight: 700 }}>
-                          <span>{o.title}</span>
-                          <HoiBadge label={o.status.toUpperCase()} />
-                        </div>
-                        <div style={{ fontSize: '0.75rem', color: '#aaa', marginTop: '0.25rem' }}>{o.content}</div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </HoiCard>
-            </div>
+            <HoiCard title="Monthly Attendance History">
+              <HoiLineChart
+                labels={(detail.monthly_history || []).map((m) => m.month)}
+                datasets={[{ label: 'Monthly Recorded %', data: (detail.monthly_history || []).map((m) => m.recorded_attendance_pct), borderColor: '#4ade80', fill: false }]}
+              />
+            </HoiCard>
 
             <HoiCard title="Daily Attendance Calendar & Punch Records">
               {!detail.attendance_calendar?.length ? (

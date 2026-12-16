@@ -190,7 +190,6 @@ export default function HoiProfileSettingsPage() {
         default_hostel_group: prefs.default_hostel_group || '',
         default_page_size: Number(prefs.default_page_size ?? 50),
         auto_refresh_enabled: Boolean(prefs.auto_refresh_enabled),
-        notifications_enabled: Boolean(prefs.notifications_enabled ?? true),
         compact_tables: Boolean(prefs.compact_tables),
       };
       const res = await academicApi.patch('/api/hoi/v1/preferences', payload);
@@ -518,15 +517,7 @@ export default function HoiProfileSettingsPage() {
                     checked={Boolean(prefs.auto_refresh_enabled)}
                     onChange={(e) => setPrefs((p) => ({ ...p, auto_refresh_enabled: e.target.checked }))}
                   />
-                  Enable adaptive conditional ETag refresh
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.77rem', color: '#ccc' }}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(prefs.notifications_enabled ?? true)}
-                    onChange={(e) => setPrefs((p) => ({ ...p, notifications_enabled: e.target.checked }))}
-                  />
-                  Show executive header alert notifications
+                  Enable real-time SSE &amp; conditional ETag auto-sync
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.77rem', color: '#ccc' }}>
                   <input
@@ -595,7 +586,7 @@ export default function HoiProfileSettingsPage() {
             />
 
             <div style={{ fontSize: '0.71rem', color: '#888' }}>
-              Preserves immutable ID (<code>{activeProf.user_id}</code>) and all historical observations/logs; revokes active sessions upon commit.
+              Preserves immutable ID (<code>{activeProf.user_id}</code>) and all historical activity &amp; audit logs; revokes active sessions upon commit.
             </div>
 
             {usernameErr && <div style={{ fontSize: '0.75rem', color: '#f87171' }}>{usernameErr}</div>}

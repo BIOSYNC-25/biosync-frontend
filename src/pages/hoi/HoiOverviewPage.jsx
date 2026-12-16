@@ -1,12 +1,10 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  AlertTriangle,
   Building2,
   CheckCircle2,
   Cpu,
   GraduationCap,
-  ShieldAlert,
   Users,
 } from 'lucide-react';
 import { useHoiAuth } from '../../utils/HoiAuthContext';
@@ -26,16 +24,17 @@ import {
 } from '../../components/hoi/HoiShared';
 
 export default function HoiOverviewPage() {
-  const { academicApi, dateRange, refreshNonce, markSyncTimestamp } = useHoiAuth();
+  const { academicApi, dateRange, refreshNonce, attendanceSyncNonce, deviceSyncNonce, markSyncTimestamp } = useHoiAuth();
   const navigate = useNavigate();
   const [data, setData] = useState(null);
   const [weeklyTrend, setWeeklyTrend] = useState(null);
   const [monthlyTrend, setMonthlyTrend] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const lastSyncRef = useRef({ att: attendanceSyncNonce, dev: deviceSyncNonce });
 
-  const loadOverview = useCallback(async ({ signal } = {}) => {
-    setLoading(true);
+  const loadOverview = useCallback(async ({ signal, silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const qs = buildDateQueryParams(dateRange).toString();
@@ -44,6 +43,7 @@ export default function HoiOverviewPage() {
         academicApi.get('/api/hoi/v1/attendance/trends?granularity=weekly&date_range=current_semester', { signal }).catch(() => null),
         academicApi.get('/api/hoi/v1/attendance/trends?granularity=monthly&date_range=current_academic_year', { signal }).catch(() => null),
       ]);
+      if (signal?.aborted) return;
       setData(ov);
       setWeeklyTrend(wk);
       setMonthlyTrend(mo);
@@ -53,15 +53,18 @@ export default function HoiOverviewPage() {
       setError(err);
       markSyncTimestamp(null, 'offline');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [academicApi, dateRange, markSyncTimestamp]);
 
   useEffect(() => {
     const controller = new AbortController();
-    loadOverview({ signal: controller.signal });
+    const isAutoOnly =
+      lastSyncRef.current.att !== attendanceSyncNonce || lastSyncRef.current.dev !== deviceSyncNonce;
+    lastSyncRef.current = { att: attendanceSyncNonce, dev: deviceSyncNonce };
+    loadOverview({ signal: controller.signal, silent: isAutoOnly && Boolean(data) });
     return () => controller.abort();
-  }, [loadOverview, refreshNonce]);
+  }, [loadOverview, refreshNonce, attendanceSyncNonce, deviceSyncNonce]);
 
   if (loading && !data) return <HoiLoadingState label="Loading Executive Institutional Overview..." />;
 
@@ -73,32 +76,38 @@ export default function HoiOverviewPage() {
   const depts = charts.department_distribution || [];
   const ver = charts.verification_breakdown || {};
   const devAvail = charts.device_availability || {};
-  const alertDist = charts.alert_distribution || {};
+  const verifiedSubtext =
+    acad.verified_attendance_pct !== null && acad.verified_attendance_pct !== undefined
+      ? `Subset: ${formatNumber(acad.verified_present)} / ${formatNumber(acad.verified_denominator)} verified (${formatPct(acad.student_verification_coverage_pct, '0.00%')} coverage)`
+      : 'Unavailable — no verified denominator';
+  const expectedSubtext = acad.is_multi_day_range
+    ? `${formatNumber(acad.date_span_days)}-day student-day aggregate · Sync: ${formatIstTimestamp(acad.last_successful_retrieval)}`
+    : `Single-day student-days · Sync: ${formatIstTimestamp(acad.last_successful_retrieval)}`;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
       <HoiErrorBanner error={error} onRetry={() => loadOverview()} />
       <HoiConfidenceBanner confidence={data?.confidence} />
 
-      {/* Academic Summary Cards */}
+      {/* Academic Summary Cards — Balanced 4x2 Executive Grid */}
       <HoiCard
         title="Academic Summary"
-        subtitle="Dynamic metrics sourced exclusively from the Academic backend (Hostel residents are never combined into Academic counts)"
+        subtitle="Factual Academic metrics sourced exclusively from the Academic backend (missing/offline data is kept pending verification, never verified absence)"
         right={
           <button type="button" className="hoi-btn-secondary" onClick={() => navigate('/hoi/academic')}>
             Open Academic Analytics
           </button>
         }
       >
-        <div className="hoi-kpi-grid">
+        <div className="hoi-kpi-grid-4">
           <HoiKpiCard label="Active Academic Students" value={formatNumber(acad.total_active_students)} subtext={`${formatNumber(acad.total_departments)} depts · ${formatNumber(acad.total_active_classes)} classes`} icon={GraduationCap} />
-          <HoiKpiCard label="Expected Student-Days" value={formatNumber(acad.expected_student_days)} subtext={`Last retrieval: ${formatIstTimestamp(acad.last_successful_retrieval)}`} icon={Users} />
-          <HoiKpiCard label="Recorded Present" value={formatNumber(acad.recorded_present)} subtext={`Recorded %: ${formatPct(acad.recorded_attendance_pct)}`} tone="success" icon={CheckCircle2} />
-          <HoiKpiCard label="Recorded Not Present" value={formatNumber(acad.recorded_not_present)} subtext={`Verified Absent: ${acad.verified_absent ?? 'Provisional'}`} tone="danger" />
-          <HoiKpiCard label="Pending Verification" value={formatNumber(acad.pending_verification)} subtext="Offline/unmapped device coverage" tone={acad.pending_verification > 0 ? 'warning' : 'default'} />
-          <HoiKpiCard label="Verified Attendance %" value={formatPct(acad.verified_attendance_pct)} subtext={`Approved Leave: ${acad.approved_leave_supported ? acad.approved_leave : 'Not Configured'}`} tone="info" />
-          <HoiKpiCard label="Students Attention" value={formatNumber(acad.students_requiring_attention)} subtext={`Critical: ${formatNumber(acad.students_critical)}`} tone={acad.students_requiring_attention > 0 ? 'warning' : 'success'} onClick={() => navigate('/hoi/watchlist')} />
-          <HoiKpiCard label="Depts Below Target" value={formatNumber(acad.departments_below_target)} subtext="Click to inspect departments" tone={acad.departments_below_target > 0 ? 'warning' : 'success'} onClick={() => navigate('/hoi/departments')} />
+          <HoiKpiCard label="Expected Student-Days" value={formatNumber(acad.expected_student_days)} subtext={expectedSubtext} icon={Users} />
+          <HoiKpiCard label="Recorded Present" value={formatNumber(acad.recorded_present)} subtext={acad.is_multi_day_range ? 'Recorded present student-days' : 'Recorded present on selected date'} tone="success" icon={CheckCircle2} />
+          <HoiKpiCard label="Recorded Not Present" value={formatNumber(acad.recorded_not_present)} subtext="Includes pending verification & verified absent" tone="danger" />
+          <HoiKpiCard label="Verified Absent" value={acad.verified_absent !== null && acad.verified_absent !== undefined ? formatNumber(acad.verified_absent) : 'UNAVAILABLE'} subtext={acad.verified_absent !== null && acad.verified_absent !== undefined ? 'Confirmed absent from completed devices' : 'Verified absence subset unavailable for history'} />
+          <HoiKpiCard label="Pending Verification" value={formatNumber(acad.pending_verification)} subtext="Offline/incomplete retrieval — not marked absent" tone={acad.pending_verification > 0 ? 'warning' : 'success'} />
+          <HoiKpiCard label="Recorded Attendance Percentage" value={formatPct(acad.recorded_attendance_pct)} subtext={`${formatNumber(acad.recorded_present)} / ${formatNumber(acad.expected_student_days)} expected student-days`} tone="info" />
+          <HoiKpiCard label="Verified Attendance Percentage" value={formatPct(acad.verified_attendance_pct)} subtext={verifiedSubtext} tone="info" />
         </div>
       </HoiCard>
 
@@ -142,7 +151,7 @@ export default function HoiOverviewPage() {
           <HoiKpiCard label="Verified Offline" value={formatNumber(infra.verified_offline_devices)} tone={infra.verified_offline_devices > 0 ? 'danger' : 'default'} />
           <HoiKpiCard label="Maintenance / Excluded" value={`${infra.devices_under_maintenance ?? 0} / ${infra.unauthorized_or_excluded_devices ?? 0}`} subtext={`Unknown/Stale: ${infra.unknown_or_stale_devices ?? 0}`} tone="muted" />
           <HoiKpiCard label="Failed Retrievals / Recovery" value={`${infra.failed_retrieval_operations ?? 0} / ${infra.pending_recovery_jobs ?? 0}`} subtext={`Automation: ${infra.automation_state || 'UNKNOWN'}`} tone={infra.failed_retrieval_operations > 0 ? 'warning' : 'default'} />
-          <HoiKpiCard label="Last Automation Run" value={infra.automation_state || 'UNKNOWN'} subtext={formatIstTimestamp(infra.last_successful_automation_execution)} tone="info" />
+          <HoiKpiCard label="Automation Operational State" value={infra.automation_state || 'UNKNOWN'} subtext={`Last execution: ${formatIstTimestamp(infra.last_successful_automation_execution)}`} tone="info" />
         </div>
       </HoiCard>
 
@@ -204,7 +213,7 @@ export default function HoiOverviewPage() {
               {
                 label: 'Recorded %',
                 data: depts.map((d) => d.recorded_attendance_pct ?? 0),
-                backgroundColor: depts.map((d) => (d.below_target ? '#fbbf24' : '#4ade80')),
+                backgroundColor: '#60a5fa',
               },
             ]}
           />
@@ -266,18 +275,6 @@ export default function HoiOverviewPage() {
               (devAvail.stale_telemetry || 0) + (devAvail.unknown || 0),
             ]}
             colors={['#4ade80', '#f87171', '#60a5fa', '#6b7280', '#fbbf24']}
-          />
-        </HoiCard>
-
-        <HoiCard
-          title="Critical Alert Distribution"
-          subtitle="Unresolved institutional alerts by severity"
-          right={<ShieldAlert size={16} style={{ color: '#fbbf24' }} />}
-        >
-          <HoiDoughnutChart
-            labels={['Critical', 'Warning', 'Informational']}
-            data={[alertDist.critical || 0, alertDist.warning || 0, alertDist.info || 0]}
-            colors={['#f87171', '#fbbf24', '#60a5fa']}
           />
         </HoiCard>
       </div>

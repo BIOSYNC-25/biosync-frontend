@@ -2,12 +2,8 @@ import React from 'react';
 import { NavLink } from 'react-router-dom';
 import {
   Activity,
-  AlertTriangle,
   BarChart3,
-  Bell,
   Building2,
-  CalendarDays,
-  ClipboardList,
   Cpu,
   FileSpreadsheet,
   Fingerprint,
@@ -28,12 +24,8 @@ export const HOI_NAV_ITEMS = [
   { path: '/hoi/hostel', label: 'Hostel Analytics', icon: Building2 },
   { path: '/hoi/students', label: 'Student Intelligence', icon: Users },
   { path: '/hoi/departments', label: 'Department Performance', icon: BarChart3 },
-  { path: '/hoi/watchlist', label: 'Attendance Watchlist', icon: AlertTriangle },
   { path: '/hoi/devices', label: 'Device Intelligence', icon: Cpu },
-  { path: '/hoi/alerts', label: 'Alerts & Exceptions', icon: Bell },
   { path: '/hoi/reports', label: 'Institutional Reports', icon: FileSpreadsheet },
-  { path: '/hoi/observations', label: 'Management Observations', icon: ClipboardList },
-  { path: '/hoi/calendar', label: 'Institutional Calendar', icon: CalendarDays },
   { path: '/hoi/system-health', label: 'System Health', icon: Activity },
   { path: '/hoi/settings', label: 'Profile & Settings', icon: Settings },
 ];

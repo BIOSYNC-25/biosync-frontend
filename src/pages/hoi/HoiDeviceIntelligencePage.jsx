@@ -14,7 +14,7 @@ import {
 } from '../../components/hoi/HoiShared';
 
 export default function HoiDeviceIntelligencePage() {
-  const { academicApi, refreshNonce } = useHoiAuth();
+  const { academicApi, refreshNonce, deviceSyncNonce, attendanceSyncNonce } = useHoiAuth();
   const [devicesData, setDevicesData] = useState(null);
   const [impactData, setImpactData] = useState(null);
   const [search, setSearch] = useState('');
@@ -22,29 +22,34 @@ export default function HoiDeviceIntelligencePage() {
   const [selectedDev, setSelectedDev] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const lastSyncRef = React.useRef({ dev: deviceSyncNonce, att: attendanceSyncNonce });
 
-  const loadData = useCallback(async ({ signal } = {}) => {
-    setLoading(true);
+  const loadData = useCallback(async ({ signal, silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const [dRes, iRes] = await Promise.all([
         academicApi.get('/api/hoi/v1/devices', { signal }),
         academicApi.get('/api/hoi/v1/devices/impact', { signal }),
       ]);
+      if (signal?.aborted) return;
       setDevicesData(dRes);
       setImpactData(iRes);
     } catch (err) {
       if (err?.name !== 'AbortError') setError(err);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [academicApi]);
 
   useEffect(() => {
     const controller = new AbortController();
-    loadData({ signal: controller.signal });
+    const isAutoOnly =
+      lastSyncRef.current.dev !== deviceSyncNonce || lastSyncRef.current.att !== attendanceSyncNonce;
+    lastSyncRef.current = { dev: deviceSyncNonce, att: attendanceSyncNonce };
+    loadData({ signal: controller.signal, silent: isAutoOnly && Boolean(devicesData) });
     return () => controller.abort();
-  }, [loadData, refreshNonce]);
+  }, [loadData, refreshNonce, deviceSyncNonce, attendanceSyncNonce]);
 
   const inspectDevice = async (devId) => {
     try {

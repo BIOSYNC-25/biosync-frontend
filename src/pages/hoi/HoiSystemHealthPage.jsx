@@ -12,34 +12,39 @@ import {
 } from '../../components/hoi/HoiShared';
 
 export default function HoiSystemHealthPage() {
-  const { academicApi, refreshNonce } = useHoiAuth();
+  const { academicApi, refreshNonce, attendanceSyncNonce, deviceSyncNonce, liveSyncState } = useHoiAuth();
   const [health, setHealth] = useState(null);
   const [auditLogs, setAuditLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const lastSyncRef = React.useRef({ att: attendanceSyncNonce, dev: deviceSyncNonce });
 
-  const loadHealth = useCallback(async ({ signal } = {}) => {
-    setLoading(true);
+  const loadHealth = useCallback(async ({ signal, silent = false } = {}) => {
+    if (!silent) setLoading(true);
     setError(null);
     try {
       const [hRes, aRes] = await Promise.all([
         academicApi.get('/api/hoi/v1/system/health', { signal }),
         academicApi.get('/api/hoi/v1/audit-logs?page=1&page_size=25', { signal }),
       ]);
+      if (signal?.aborted) return;
       setHealth(hRes);
       setAuditLogs(aRes?.logs || []);
     } catch (err) {
       if (err?.name !== 'AbortError') setError(err);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [academicApi]);
 
   useEffect(() => {
     const controller = new AbortController();
-    loadHealth({ signal: controller.signal });
+    const isAutoOnly =
+      lastSyncRef.current.att !== attendanceSyncNonce || lastSyncRef.current.dev !== deviceSyncNonce;
+    lastSyncRef.current = { att: attendanceSyncNonce, dev: deviceSyncNonce };
+    loadHealth({ signal: controller.signal, silent: isAutoOnly && Boolean(health) });
     return () => controller.abort();
-  }, [loadHealth, refreshNonce]);
+  }, [loadHealth, refreshNonce, attendanceSyncNonce, deviceSyncNonce]);
 
   if (loading && !health) return <HoiLoadingState label="Checking Academic & Hostel System Health..." />;
 
@@ -53,12 +58,13 @@ export default function HoiSystemHealthPage() {
             <HoiKpiCard label="HOI SQLite Integrity" value={health?.database_health?.hoi_sqlite_integrity || '—'} tone={health?.database_health?.hoi_sqlite_integrity === 'ok' ? 'success' : 'warning'} />
             <HoiKpiCard label="Archive Days Indexed" value={health?.database_health?.archive_days_indexed ?? 0} />
             <HoiKpiCard label="Master Workbook" value={health?.excel_synchronization?.master_workbook_present ? 'Present' : 'Missing'} subtext={formatIstTimestamp(health?.excel_synchronization?.master_last_modified_ist)} tone={health?.excel_synchronization?.master_workbook_present ? 'success' : 'danger'} />
-            <HoiKpiCard label="Automation State" value={health?.automation?.state || 'UNKNOWN'} subtext={`Health: ${health?.automation?.health_state || 'UNKNOWN'}`} />
+            <HoiKpiCard label="Automation Operational State" value={health?.automation?.state || 'UNKNOWN'} subtext={`Health: ${health?.automation?.health_state || 'UNKNOWN'}`} />
+            <HoiKpiCard label="Last Automation Run" value={formatIstTimestamp(health?.automation?.last_run_at)} subtext={`Next: ${health?.automation?.next_scheduled_run || 'Scheduled'}`} />
             <HoiKpiCard label="Last SDK Run" value={formatIstTimestamp(health?.sdk_processing?.last_run)} />
             <HoiKpiCard label="Last Verified Backup" value={formatIstTimestamp(health?.last_verified_backup_timestamp)} />
           </div>
           <div style={{ fontSize: '0.75rem', color: '#888' }}>
-            Transport: <strong>{health?.realtime_transport}</strong> · Recovery Queue Ready: <strong>{health?.recovery_operations?.queue_ready ?? 0}</strong> · Daily Master Work Date: <strong>{health?.excel_synchronization?.daily_master?.current_work_date || '—'}</strong>
+            Sync Transport: <strong>{health?.sse_supported ? `SSE Push + ETag 304 (${liveSyncState?.mode || 'active'})` : 'Conditional ETag Polling'}</strong> · Recovery Queue Ready: <strong>{health?.recovery_operations?.queue_ready ?? 0}</strong> · Daily Master Work Date: <strong>{health?.excel_synchronization?.daily_master?.current_work_date || '—'}</strong>
           </div>
         </HoiCard>
 
