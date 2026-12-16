@@ -1,8 +1,61 @@
-import React from 'react';
+import React, { Component, Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './utils/AuthContext';
 import { HostelAuthProvider } from './utils/HostelAuthContext';
 import { HostelRealtimeProvider } from './utils/HostelRealtimeContext';
+import { HoiAuthProvider } from './utils/HoiAuthContext';
+
+const HoiDashboardLayout = lazy(() => import('./components/hoi/HoiDashboardLayout'));
+const HoiLoginPage = lazy(() => import('./pages/hoi/HoiLoginPage'));
+const HoiOverviewPage = lazy(() => import('./pages/hoi/HoiOverviewPage'));
+const HoiAcademicPage = lazy(() => import('./pages/hoi/HoiAcademicPage'));
+const HoiHostelPage = lazy(() => import('./pages/hoi/HoiHostelPage'));
+const HoiStudentsPage = lazy(() => import('./pages/hoi/HoiStudentsPage'));
+const HoiDepartmentPerformancePage = lazy(() => import('./pages/hoi/HoiDepartmentPerformancePage'));
+const HoiDeviceIntelligencePage = lazy(() => import('./pages/hoi/HoiDeviceIntelligencePage'));
+const HoiReportsPage = lazy(() => import('./pages/hoi/HoiReportsPage'));
+const HoiSystemHealthPage = lazy(() => import('./pages/hoi/HoiSystemHealthPage'));
+const HoiProfileSettingsPage = lazy(() => import('./pages/hoi/HoiProfileSettingsPage'));
+
+class HoiChunkErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+  static getDerivedStateFromError(error) {
+    return { hasError: true, message: error?.message || 'Failed to load HOI module chunk.' };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div role="alert" style={{ minHeight: '100vh', background: '#0f0f0f', color: '#fecaca', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1.5rem' }}>
+          <div style={{ maxWidth: '460px', background: '#141414', border: '1px solid #7f1d1d', borderRadius: '4px', padding: '1.5rem' }}>
+            <div style={{ fontWeight: 800, marginBottom: '0.5rem', letterSpacing: '0.06em' }}>HOI MODULE LOAD ERROR</div>
+            <div style={{ fontSize: '0.82rem', marginBottom: '1rem' }}>{this.state.message}</div>
+            <button type="button" className="btn-solid" onClick={() => window.location.reload()} style={{ background: '#fff', color: '#000' }}>
+              Reload Page
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const HoiRouteSuspense = ({ children }) => (
+  <HoiChunkErrorBoundary>
+    <Suspense
+      fallback={
+        <div style={{ minHeight: '100vh', background: '#0f0f0f', color: '#aaa', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.82rem', letterSpacing: '0.08em' }}>
+          LOADING HOI MODULE...
+        </div>
+      }
+    >
+      {children}
+    </Suspense>
+  </HoiChunkErrorBoundary>
+);
 import HostelDashboardLayout from './components/HostelDashboardLayout';
 import HostelOverviewPage from './pages/hostel/HostelOverviewPage';
 import HostelSyncPage from './pages/hostel/HostelSyncPage';
@@ -79,8 +132,10 @@ function App() {
     <BrowserRouter>
       <AuthProvider>
         <HostelAuthProvider>
+        <HoiAuthProvider>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
+          <Route path="/hoi/login" element={<HoiRouteSuspense><HoiLoginPage /></HoiRouteSuspense>} />
           
           {/* Protected Admin Dashboard Routes */}
           <Route path="/" element={<DashboardLayoutWrapper />}>
@@ -140,7 +195,28 @@ function App() {
             <Route path="backups" element={<HostelBackupsPage />} />
           </Route>
 
+          {/* Protected Head of the Institution (HOI) Control Panel Routes */}
+          <Route path="/hoi" element={<HoiRouteSuspense><HoiDashboardLayout /></HoiRouteSuspense>}>
+            <Route index element={<HoiOverviewPage />} />
+            <Route path="academic" element={<HoiAcademicPage />} />
+            <Route path="hostel" element={<HoiHostelPage />} />
+            <Route path="students" element={<HoiStudentsPage />} />
+            <Route path="students/hostel/:residentId" element={<HoiStudentsPage />} />
+            <Route path="students/:empCode" element={<HoiStudentsPage />} />
+            <Route path="departments" element={<HoiDepartmentPerformancePage />} />
+            <Route path="watchlist" element={<Navigate to="/hoi" replace />} />
+            <Route path="devices" element={<HoiDeviceIntelligencePage />} />
+            <Route path="alerts" element={<Navigate to="/hoi" replace />} />
+            <Route path="reports" element={<HoiReportsPage />} />
+            <Route path="observations" element={<Navigate to="/hoi" replace />} />
+            <Route path="calendar" element={<Navigate to="/hoi" replace />} />
+            <Route path="system-health" element={<HoiSystemHealthPage />} />
+            <Route path="settings" element={<HoiProfileSettingsPage />} />
+            <Route path="*" element={<Navigate to="/hoi" replace />} />
+          </Route>
+
         </Routes>
+        </HoiAuthProvider>
         </HostelAuthProvider>
       </AuthProvider>
     </BrowserRouter>
