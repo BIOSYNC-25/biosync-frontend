@@ -1,4 +1,4 @@
-import { HoiApiError } from './hoiAcademicApi';
+import { HoiApiError } from './hoiAcademicApi.js';
 
 /**
  * Isolated Hostel HOI API client targeting `/api/hoi/v1/*` on the Hostel backend (port 8001).
