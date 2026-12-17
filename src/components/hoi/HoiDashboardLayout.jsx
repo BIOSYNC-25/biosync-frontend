@@ -10,6 +10,7 @@ import {
   User,
 } from 'lucide-react';
 import HoiSidebar, { HOI_NAV_ITEMS } from './HoiSidebar';
+import RestoringSessionView from '../RestoringSessionView';
 import { useHoiAuth } from '../../utils/HoiAuthContext';
 import { DATE_RANGE_PRESETS, formatIstTimestamp } from '../../utils/hoiAnalyticsUtils';
 import { HoiBadge } from './HoiShared';
@@ -46,6 +47,9 @@ export default function HoiDashboardLayout() {
   const {
     isAuthenticated,
     isRestoring,
+    restoreNetworkError,
+    sessionNotice,
+    retryRestore,
     user,
     academicConnection,
     hostelConnection,
@@ -64,38 +68,18 @@ export default function HoiDashboardLayout() {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   if (isRestoring) {
+    return <RestoringSessionView status="restoring" portalLabel="HOI Control Panel" />;
+  }
+
+  if (restoreNetworkError && !isAuthenticated) {
     return (
-      <div
-        className="admin-theme"
-        style={{
-          minHeight: '100vh',
-          background: '#000',
-          color: '#e5e5e5',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          padding: '2rem',
-        }}
-      >
-        <div
-          style={{
-            background: '#141414',
-            border: '1px solid #262626',
-            borderRadius: '4px',
-            padding: '1.75rem 2.25rem',
-            textAlign: 'center',
-            maxWidth: '420px',
-            width: '100%',
-          }}
-        >
-          <div style={{ fontSize: '0.8rem', fontWeight: 900, letterSpacing: '0.14em', color: '#fff' }}>
-            AUTHENTICATION RESTORING
-          </div>
-          <div style={{ fontSize: '0.72rem', color: '#888', marginTop: '0.5rem', fontFamily: 'monospace' }}>
-            Verifying active HOI institutional session...
-          </div>
-        </div>
-      </div>
+      <RestoringSessionView
+        status="network_error"
+        portalLabel="HOI Control Panel"
+        notice={sessionNotice}
+        onRetry={retryRestore}
+        onReturnToLogin={() => navigate('/hoi/login', { replace: true, state: { from: location } })}
+      />
     );
   }
 

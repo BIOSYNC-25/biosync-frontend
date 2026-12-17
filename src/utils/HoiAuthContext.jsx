@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { createHoiAcademicApiClient, getAcademicHoiBaseUrl } from './hoiAcademicApi';
+import { createHoiAcademicApiClient, getAcademicHoiAuthBaseUrl, getAcademicHoiBaseUrl } from './hoiAcademicApi';
 import {
   createHoiHostelApiClient,
   getHostelHoiBaseUrl,
@@ -16,6 +16,15 @@ import {
  * - Maintains independent Academic (:8000) and Hostel (:8001) live SSE + ETag synchronization.
  */
 const HoiAuthContext = createContext(null);
+
+const withHoiRefreshLock = async (fn) => {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    return navigator.locks.request('biosync_hoi_refresh_lock', fn);
+  }
+  return fn();
+};
+
+const delayHoiMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export const isHoiCookieRefreshEnabled = () => {
   const flag =
@@ -55,6 +64,7 @@ export const HoiAuthProvider = ({ children }) => {
 
   const [sessionState, setSessionState] = useState({
     isRestoring: shouldRestoreHoiOnBoot,
+    restoreNetworkError: false,
     isAuthenticated: false,
     user: null,
     accessExpiresAtUtc: null,
@@ -120,6 +130,7 @@ export const HoiAuthProvider = ({ children }) => {
     });
     setSessionState({
       isRestoring: false,
+      restoreNetworkError: false,
       isAuthenticated: false,
       user: null,
       accessExpiresAtUtc: null,
@@ -130,63 +141,117 @@ export const HoiAuthProvider = ({ children }) => {
     });
   }, []);
 
-  const refreshSession = useCallback(async ({ allowCookieRestore = false } = {}) => {
+  const refreshSession = useCallback(async ({ allowCookieRestore = false, retryOnTransient = false } = {}) => {
     const useCookieMode = isHoiCookieRefreshEnabled();
     if (!refreshTokenRef.current && !(allowCookieRestore && useCookieMode)) {
       if (allowCookieRestore) {
-        setSessionState((prev) => ({ ...prev, isRestoring: false }));
+        setSessionState((prev) => ({ ...prev, isRestoring: false, restoreNetworkError: false }));
       }
       return false;
     }
     if (refreshPromiseRef.current) {
       return refreshPromiseRef.current;
     }
-    const baseUrl = getAcademicHoiBaseUrl();
-    const run = (async () => {
-      try {
-        const res = await fetch(`${baseUrl}/api/hoi/v1/auth/refresh`, {
-          method: 'POST',
-          ...(useCookieMode ? { credentials: 'include' } : {}),
-          headers: {
-            'Content-Type': 'application/json',
-            'ngrok-skip-browser-warning': 'true',
-          },
-          body: JSON.stringify(
-            refreshTokenRef.current ? { refresh_token: refreshTokenRef.current } : {}
-          ),
-          cache: 'no-store',
-        });
-        if (!res.ok) {
-          setSessionState((prev) => ({ ...prev, isRestoring: false }));
-          return false;
+    const baseUrl = useCookieMode ? getAcademicHoiAuthBaseUrl() : getAcademicHoiBaseUrl();
+    const maxAttempts = retryOnTransient ? 3 : 1;
+
+    const run = withHoiRefreshLock(async () => {
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          const res = await fetch(`${baseUrl}/api/hoi/v1/auth/refresh`, {
+            method: 'POST',
+            ...(useCookieMode ? { credentials: 'include' } : {}),
+            headers: {
+              'Content-Type': 'application/json',
+              'ngrok-skip-browser-warning': 'true',
+              ...(useCookieMode ? { 'X-Biosync-Csrf': '1', 'X-Biosync-Cookie-Mode': '1' } : {}),
+            },
+            body: JSON.stringify(
+              !useCookieMode && refreshTokenRef.current ? { refresh_token: refreshTokenRef.current } : {}
+            ),
+            cache: 'no-store',
+          });
+
+          if (res.status === 502 || res.status === 503 || res.status === 504) {
+            if (attempt < maxAttempts) {
+              await delayHoiMs(attempt * 500);
+              continue;
+            }
+            setSessionState((prev) => ({
+              ...prev,
+              isRestoring: false,
+              restoreNetworkError: !academicTokenRef.current,
+              sessionNotice: 'Unable to verify HOI session right now (backend temporarily unreachable).',
+            }));
+            return 'network_error';
+          }
+
+          if (!res.ok) {
+            const payload = await res.json().catch(() => ({}));
+            const code = payload?.error_code || payload?.detail?.error_code || '';
+            const msg = payload?.message || payload?.detail?.message || null;
+            if (academicTokenRef.current || ['TOKEN_REUSE_REVOKED', 'ACCOUNT_DISABLED'].includes(code)) {
+              clearSession(msg || 'Your HOI session has expired or was revoked.');
+            } else {
+              setSessionState((prev) => ({ ...prev, isRestoring: false, restoreNetworkError: false }));
+            }
+            return false;
+          }
+
+          const data = await res.json();
+          if (!data?.academic_token || data?.user?.role !== 'hoi') {
+            clearSession(null);
+            return false;
+          }
+          academicTokenRef.current = data.academic_token;
+          hostelTokenRef.current = data.hostel_token || null;
+          refreshTokenRef.current = useCookieMode ? null : (data.refresh_token || null);
+          setAcademicConnection('connected');
+          setHostelConnection(
+            isHostelHoiFeatureEnabled()
+              ? (data.hostel_token ? 'connected' : 'offline')
+              : 'pending_integration'
+          );
+          setSessionState((prev) => ({
+            ...prev,
+            isRestoring: false,
+            restoreNetworkError: false,
+            isAuthenticated: true,
+            user: data.user || prev.user,
+            accessExpiresAtUtc: data.access_expires_at_utc || prev.accessExpiresAtUtc,
+            sessionExpiresAtUtc: data.session_expires_at_utc || prev.sessionExpiresAtUtc,
+            sessionNotice: null,
+            lastVerifiedSyncIst: prev.lastVerifiedSyncIst || new Date().toISOString(),
+            lastHostelSyncIst: isHostelHoiFeatureEnabled()
+              ? (prev.lastHostelSyncIst || new Date().toISOString())
+              : null,
+          }));
+          return true;
+        } catch {
+          if (attempt < maxAttempts) {
+            await delayHoiMs(attempt * 500);
+            continue;
+          }
+          setSessionState((prev) => ({
+            ...prev,
+            isRestoring: false,
+            restoreNetworkError: !academicTokenRef.current,
+            sessionNotice: 'Network or proxy error while verifying HOI session.',
+          }));
+          return 'network_error';
         }
-        const data = await res.json();
-        academicTokenRef.current = data.academic_token;
-        hostelTokenRef.current = data.hostel_token;
-        refreshTokenRef.current = data.refresh_token || null;
-        setSessionState((prev) => ({
-          ...prev,
-          isRestoring: false,
-          isAuthenticated: true,
-          user: data.user || prev.user,
-          accessExpiresAtUtc: data.access_expires_at_utc || prev.accessExpiresAtUtc,
-          sessionExpiresAtUtc: data.session_expires_at_utc || prev.sessionExpiresAtUtc,
-        }));
-        return true;
-      } catch {
-        setSessionState((prev) => ({ ...prev, isRestoring: false }));
-        return false;
-      } finally {
-        refreshPromiseRef.current = null;
       }
-    })();
+      return 'network_error';
+    }).finally(() => {
+      refreshPromiseRef.current = null;
+    });
     refreshPromiseRef.current = run;
     return run;
-  }, []);
+  }, [clearSession]);
 
   useEffect(() => {
     if (!shouldRestoreHoiOnBoot) return undefined;
-    refreshSession({ allowCookieRestore: true });
+    refreshSession({ allowCookieRestore: true, retryOnTransient: true });
     return undefined;
   }, [shouldRestoreHoiOnBoot, refreshSession]);
 
@@ -245,7 +310,7 @@ export const HoiAuthProvider = ({ children }) => {
       }
       academicTokenRef.current = resp.academic_token;
       hostelTokenRef.current = resp.hostel_token || null;
-      refreshTokenRef.current = resp.refresh_token || null;
+      refreshTokenRef.current = isHoiCookieRefreshEnabled() ? null : (resp.refresh_token || null);
 
       const meResp = await academicApi.get('/api/hoi/v1/auth/me', { bypassEtag: true });
       if (!meResp?.user || meResp.user.role !== 'hoi') {
@@ -320,9 +385,12 @@ export const HoiAuthProvider = ({ children }) => {
   );
 
   const logout = useCallback(async () => {
+    const shouldCallBackendLogout = Boolean(academicTokenRef.current) || isHoiCookieRefreshEnabled();
     await Promise.allSettled([
       revokeHostelSession({ revokeAll: false, reason: 'logout' }),
-      academicTokenRef.current ? academicApi.post('/api/hoi/v1/auth/logout', undefined) : Promise.resolve(),
+      shouldCallBackendLogout
+        ? academicApi.post('/api/hoi/v1/auth/logout', undefined, { skipUnauthorizedHandler: true })
+        : Promise.resolve(),
     ]);
     try {
       broadcastRef.current?.postMessage({ type: 'session_invalidated', notice: 'Signed out cleanly.' });
@@ -824,6 +892,30 @@ export const HoiAuthProvider = ({ children }) => {
     };
   }, [sessionState.isAuthenticated, preferences, hostelApi, applyHostelRevisionSnapshot, refreshSession, clearSession]);
 
+  // Load preferences automatically after cookie-based session restoration
+  useEffect(() => {
+    if (!sessionState.isAuthenticated || preferences !== null || !academicTokenRef.current) return undefined;
+    let cancelled = false;
+    academicApi
+      .get('/api/hoi/v1/preferences', { bypassEtag: true })
+      .then((prefResp) => {
+        if (cancelled) return;
+        const loadedPrefs = prefResp?.preferences || null;
+        if (loadedPrefs) {
+          setPreferences(loadedPrefs);
+          if (loadedPrefs.default_date_range && loadedPrefs.default_date_range !== 'custom') {
+            setDateRange((prev) => ({ ...prev, preset: loadedPrefs.default_date_range }));
+          }
+        }
+      })
+      .catch(() => {
+        // Non-blocking preference initialization
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionState.isAuthenticated, preferences, academicApi]);
+
   // Proactive refresh 90 seconds before short-lived access token expires
   useEffect(() => {
     if (!sessionState.isAuthenticated || !sessionState.accessExpiresAtUtc) return undefined;
@@ -836,9 +928,20 @@ export const HoiAuthProvider = ({ children }) => {
     return () => clearInterval(id);
   }, [sessionState.isAuthenticated, sessionState.accessExpiresAtUtc, refreshSession]);
 
+  const retryRestore = useCallback(() => {
+    setSessionState((prev) => ({
+      ...prev,
+      isRestoring: true,
+      restoreNetworkError: false,
+      sessionNotice: null,
+    }));
+    return refreshSession({ allowCookieRestore: true, retryOnTransient: true });
+  }, [refreshSession]);
+
   const value = useMemo(
     () => ({
       isRestoring: Boolean(sessionState.isRestoring),
+      restoreNetworkError: Boolean(sessionState.restoreNetworkError),
       cookieRefreshEnabled: isHoiCookieRefreshEnabled(),
       isAuthenticated: sessionState.isAuthenticated,
       user: sessionState.user,
@@ -871,6 +974,7 @@ export const HoiAuthProvider = ({ children }) => {
       markHostelSyncTimestamp,
       login,
       logout,
+      retryRestore,
       clearSession,
     }),
     [
@@ -897,6 +1001,7 @@ export const HoiAuthProvider = ({ children }) => {
       markHostelSyncTimestamp,
       login,
       logout,
+      retryRestore,
       clearSession,
     ]
   );

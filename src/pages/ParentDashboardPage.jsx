@@ -115,55 +115,7 @@ export default function ParentDashboardPage() {
         setError('No attendance record found for this register number, year, class, and selected range.');
         return;
       }
-      // Fallback for demonstration if backend is not ready
-      if (err.message.includes('fetch') || err.message.includes('API error') || err.message.includes('Failed to fetch')) {
-         console.warn('Backend unavailable. Using mock data for demo purposes.');
-         
-         const daysDiff = Math.ceil((new Date(endDate) - new Date(startDate)) / (1000 * 60 * 60 * 24)) + 1;
-         const totalDays = Math.max(1, daysDiff);
-         const absentDays = Math.floor(Math.random() * (totalDays * 0.3)); // up to 30% absent
-         const presentDays = totalDays - absentDays;
-         const pct = ((presentDays / totalDays) * 100).toFixed(1);
-
-         const mockDaily = [];
-         let curr = new Date(startDate);
-         const end = new Date(endDate);
-         while(curr <= end) {
-            mockDaily.push({
-               date: curr.toISOString().split('T')[0],
-               status: Math.random() > 0.2 ? 'Present' : 'Absent',
-               punch_time: Math.random() > 0.2 ? '08:45' : '-',
-               class_name: `${year} ${className}`
-            });
-            curr.setDate(curr.getDate() + 1);
-         }
-
-         const mockData = {
-          reg_no: regNo,
-          student_name: "Student Profile",
-          class_name: `${year} ${className}`,
-          department: className.split(' ')[0],
-          start_date: startDate,
-          end_date: endDate,
-          summary: {
-            total_days: totalDays,
-            present_days: presentDays,
-            absent_days: absentDays,
-            attendance_percentage: parseFloat(pct)
-          },
-          daily_records: mockDaily,
-          chart_data: {
-            present_absent: [
-              { name: "Present", value: presentDays },
-              { name: "Absent", value: absentDays }
-            ],
-            daily_trend: mockDaily.map((r) => ({ date: r.date, value: r.status === 'Present' ? 100 : 0 }))
-          }
-         };
-         setData(mockData);
-      } else {
-         setError('Unable to load attendance report. Please try again.');
-      }
+      setError(err.message || 'Unable to load attendance report. Please try again.');
     } finally {
       setLoading(false);
     }

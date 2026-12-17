@@ -1,14 +1,48 @@
 const getBaseUrl = () => {
   if (typeof window !== 'undefined' && window.__BIOSYNC_API_URL__) {
-    return window.__BIOSYNC_API_URL__;
+    return String(window.__BIOSYNC_API_URL__).replace(/\/+$/, '');
   }
-  if (typeof window !== 'undefined' && localStorage.getItem('biosync_api_url')) {
-    return localStorage.getItem('biosync_api_url');
+  const configured =
+    typeof import.meta !== 'undefined' && import.meta.env?.VITE_ACADEMIC_API_URL
+      ? String(import.meta.env.VITE_ACADEMIC_API_URL).trim().replace(/\/+$/, '')
+      : '';
+  if (configured) {
+    return configured;
   }
-  if (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+  if (
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+  ) {
     return 'http://localhost:8000';
   }
-  return "https://interoptic-nonissuable-grayce.ngrok-free.dev";
+  return 'https://interoptic-nonissuable-grayce.ngrok-free.dev';
+};
+
+export const getAcademicAuthBaseUrl = () => {
+  if (typeof window !== 'undefined' && window.__BIOSYNC_API_URL__) {
+    return String(window.__BIOSYNC_API_URL__).replace(/\/+$/, '');
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.location &&
+    typeof window.location.origin === 'string' &&
+    window.location.origin.startsWith('http')
+  ) {
+    return '';
+  }
+  return getBaseUrl();
+};
+
+const isPortalAuthEndpoint = (endpoint) => {
+  const pathOnly = String(endpoint || '').split('?')[0];
+  return (
+    pathOnly === '/admin/login' ||
+    pathOnly === '/department/login' ||
+    pathOnly === '/parent/login' ||
+    pathOnly === '/auth/refresh' ||
+    pathOnly === '/auth/logout' ||
+    pathOnly === '/auth/me'
+  );
 };
 
 // In-memory conditional ETag cache and in-flight GET deduplication registry.
@@ -18,19 +52,13 @@ const inFlightGets = new Map();
 let globalCacheEpoch = 0;
 let sessionEpoch = 0;
 let portalAccessToken = null;
+let portalAuthScope = 'anon';
 let onUnauthorizedCallback = null;
+let refreshSessionCallback = null;
 
 const getAuthScopeKey = () => {
   const tokenSuffix = portalAccessToken ? portalAccessToken.slice(-16) : 'anon';
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return `ssr|${tokenSuffix}`;
-  }
-  const auth = window.localStorage.getItem('biosync_auth') || '';
-  const role = window.localStorage.getItem('biosync_role') || '';
-  const adminUser = window.localStorage.getItem('biosync_admin_user') || '';
-  const deptUser = window.localStorage.getItem('biosync_department_user') || '';
-  const parentUser = window.localStorage.getItem('biosync_parent_user') || '';
-  return `${auth}|${role}|${adminUser}|${deptUser}|${parentUser}|${tokenSuffix}`;
+  return `${portalAuthScope}|${tokenSuffix}`;
 };
 
 const normalizeHeadersFingerprint = (headers) => {
@@ -119,7 +147,8 @@ const createAbortError = () => {
   return err;
 };
 
-const executeFetch = async (url, endpoint, fetchOptions, headers, resourceKey, options) => {
+const executeFetch = async (baseUrl, endpoint, fetchOptions, headers, resourceKey, options, _retried = false) => {
+  const url = `${baseUrl}${endpoint}`;
   const bypassEtag = Boolean(options.bypassEtag);
   const requestGlobalEpoch = globalCacheEpoch;
   const requestSessionEpoch = sessionEpoch;
@@ -131,10 +160,14 @@ const executeFetch = async (url, endpoint, fetchOptions, headers, resourceKey, o
     requestHeaders['If-None-Match'] = cachedEntry.etag;
   }
 
+  const credentialsMode =
+    fetchOptions.credentials || (isPortalAuthEndpoint(endpoint) ? 'include' : 'same-origin');
+
   let response;
   try {
     response = await fetch(url, {
       ...fetchOptions,
+      credentials: credentialsMode,
       cache: fetchOptions.cache || 'no-store',
       headers: requestHeaders,
     });
@@ -180,6 +213,7 @@ const executeFetch = async (url, endpoint, fetchOptions, headers, resourceKey, o
     const fallbackAuthScope = getAuthScopeKey();
     const retryResponse = await fetch(url, {
       ...fetchOptions,
+      credentials: credentialsMode,
       cache: 'no-store',
       headers: cleanHeaders,
     });
@@ -211,13 +245,42 @@ const executeFetch = async (url, endpoint, fetchOptions, headers, resourceKey, o
   }
 
   if (!response.ok) {
-    if (response.status === 401 && !String(endpoint || '').endsWith('/login')) {
+    if (
+      response.status === 401 &&
+      !options.skipAuth &&
+      !isPortalAuthEndpoint(endpoint) &&
+      !_retried &&
+      typeof refreshSessionCallback === 'function'
+    ) {
+      const refreshOutcome = await refreshSessionCallback();
+      if (refreshOutcome === true) {
+        const retryHeaders = { ...headers };
+        if (portalAccessToken) {
+          retryHeaders.Authorization = `Bearer ${portalAccessToken}`;
+        }
+        return executeFetch(baseUrl, endpoint, fetchOptions, retryHeaders, resourceKey, options, true);
+      }
+      if (refreshOutcome === 'network_error') {
+        const netErr = new Error('Unable to verify Academic session due to temporary network interruption.');
+        netErr.status = 0;
+        netErr.isNetworkError = true;
+        netErr.endpoint = endpoint;
+        throw netErr;
+      }
+    }
+
+    if (
+      response.status === 401 &&
+      !options.skipUnauthorizedHandler &&
+      !isPortalAuthEndpoint(endpoint)
+    ) {
       try {
         onUnauthorizedCallback?.(endpoint);
       } catch {
         // Ignore callback failures
       }
     }
+
     const errorData = await response.json().catch(() => ({}));
     const detailObj =
       errorData && typeof errorData.detail === 'object' && errorData.detail !== null
@@ -265,6 +328,7 @@ let consumerCounter = 0;
 
 export const api = {
   getBaseUrl,
+  getAcademicAuthBaseUrl,
 
   setPortalToken: (token) => {
     portalAccessToken = token || null;
@@ -274,10 +338,21 @@ export const api = {
     inFlightGets.clear();
   },
 
+  setPortalScope: (role, username, department = '') => {
+    portalAuthScope = role ? `${role}|${username || ''}|${department || ''}` : 'anon';
+    globalCacheEpoch += 1;
+    etagCache.clear();
+    inFlightGets.clear();
+  },
+
   getPortalToken: () => portalAccessToken,
 
   setOnUnauthorized: (cb) => {
     onUnauthorizedCallback = typeof cb === 'function' ? cb : null;
+  },
+
+  setRefreshSession: (cb) => {
+    refreshSessionCallback = typeof cb === 'function' ? cb : null;
   },
 
   clearCache: () => {
@@ -296,8 +371,7 @@ export const api = {
   },
 
   request: async (endpoint, options = {}) => {
-    const baseUrl = getBaseUrl();
-    const url = `${baseUrl}${endpoint}`;
+    const baseUrl = isPortalAuthEndpoint(endpoint) ? getAcademicAuthBaseUrl() : getBaseUrl();
     const method = String(options.method || 'GET').toUpperCase();
     const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
     const hasBody = options.body !== undefined;
@@ -308,11 +382,13 @@ export const api = {
       bypassEtag = false,
       returnMeta = false,
       skipAuth = false,
+      skipUnauthorizedHandler = false,
       ...restOptions
     } = options;
 
     const headers = {
       'ngrok-skip-browser-warning': 'true',
+      ...(endpoint === '/auth/refresh' || endpoint === '/auth/logout' ? { 'X-Biosync-Csrf': '1' } : {}),
       ...(hasBody && !isFormData ? { 'Content-Type': 'application/json' } : {}),
       ...(!skipAuth && portalAccessToken ? { Authorization: `Bearer ${portalAccessToken}` } : {}),
       ...options.headers,
@@ -323,7 +399,7 @@ export const api = {
     try {
       // Deduplicate simultaneous identical GET requests while keeping per-consumer
       // AbortSignal isolation so cancelling one consumer never disrupts others.
-      if (method === 'GET' && dedupe !== false && !bypassEtag) {
+      if (method === 'GET' && dedupe !== false && !bypassEtag && !isPortalAuthEndpoint(endpoint)) {
         if (callerSignal?.aborted) {
           throw createAbortError();
         }
@@ -333,12 +409,12 @@ export const api = {
           const sharedController = new AbortController();
           const consumers = new Set();
           const promise = executeFetch(
-            url,
+            baseUrl,
             endpoint,
             { ...restOptions, method, signal: sharedController.signal },
             headers,
             resourceKey,
-            { bypassEtag }
+            { bypassEtag, skipAuth, skipUnauthorizedHandler }
           ).finally(() => {
             if (inFlightGets.get(resourceKey) === entry) {
               inFlightGets.delete(resourceKey);
@@ -353,11 +429,7 @@ export const api = {
 
         const result = await new Promise((resolve, reject) => {
           let settled = false;
-          const cleanupListener = () => {
-            if (callerSignal) {
-              callerSignal.removeEventListener('abort', onCallerAbort);
-            }
-          };
+          let cleanupListener = () => {};
           const onCallerAbort = () => {
             if (settled) return;
             settled = true;
@@ -370,6 +442,11 @@ export const api = {
               }
             }
             reject(createAbortError());
+          };
+          cleanupListener = () => {
+            if (callerSignal) {
+              callerSignal.removeEventListener('abort', onCallerAbort);
+            }
           };
 
           if (callerSignal) {
@@ -398,12 +475,12 @@ export const api = {
       }
 
       const result = await executeFetch(
-        url,
+        baseUrl,
         endpoint,
         { ...restOptions, method, signal: callerSignal },
         headers,
         resourceKey,
-        { bypassEtag }
+        { bypassEtag, skipAuth, skipUnauthorizedHandler }
       );
       return returnMeta ? result : result.data;
     } catch (error) {

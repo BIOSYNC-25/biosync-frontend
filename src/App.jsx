@@ -1,9 +1,10 @@
 import React, { Component, Suspense, lazy } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './utils/AuthContext';
 import { HostelAuthProvider } from './utils/HostelAuthContext';
 import { HostelRealtimeProvider } from './utils/HostelRealtimeContext';
 import { HoiAuthProvider } from './utils/HoiAuthContext';
+import RestoringSessionView from './components/RestoringSessionView';
 
 const HoiDashboardLayout = lazy(() => import('./components/hoi/HoiDashboardLayout'));
 const HoiLoginPage = lazy(() => import('./pages/hoi/HoiLoginPage'));
@@ -95,34 +96,88 @@ import UserDailyPage from './pages/UserDailyPage';
 import ParentDashboardPage from './pages/ParentDashboardPage';
 
 const DashboardLayoutWrapper = () => {
-  const { isAuthenticated, userRole } = useAuth();
+  const { isAuthenticated, isRestoring, authStatus, userRole, sessionNotice, retryRestore } = useAuth();
   const location = useLocation();
+  const navigate = useNavigate();
+
+  if (isRestoring) {
+    return <RestoringSessionView status="restoring" portalLabel="Academic Administrator" />;
+  }
 
   if (location.pathname === '/') {
-    if (!isAuthenticated) return <HomePage />;
-    if (userRole === 'admin') return <DashboardLayout />;
+    if (isAuthenticated && userRole === 'admin') return <DashboardLayout />;
     return <HomePage />;
   }
 
+  if (authStatus === 'network_error' && !isAuthenticated) {
+    return (
+      <RestoringSessionView
+        status="network_error"
+        portalLabel="Academic Administrator"
+        notice={sessionNotice}
+        onRetry={retryRestore}
+        onReturnToLogin={() => navigate('/login', { replace: true, state: { from: location, preferredRole: 'admin' } })}
+      />
+    );
+  }
+
   if (!isAuthenticated || userRole !== 'admin') {
-    return <Navigate to="/" replace />;
+    return <Navigate to="/login" replace state={{ from: location, preferredRole: 'admin' }} />;
   }
 
   return <DashboardLayout />;
 };
 
 const DepartmentDashboardLayoutWrapper = () => {
-  const { isAuthenticated, userRole } = useAuth();
+  const { isAuthenticated, isRestoring, authStatus, userRole, sessionNotice, retryRestore } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  if (isRestoring) {
+    return <RestoringSessionView status="restoring" portalLabel="Department Portal" />;
+  }
+
+  if (authStatus === 'network_error' && !isAuthenticated) {
+    return (
+      <RestoringSessionView
+        status="network_error"
+        portalLabel="Department Portal"
+        notice={sessionNotice}
+        onRetry={retryRestore}
+        onReturnToLogin={() => navigate('/login', { replace: true, state: { from: location, preferredRole: 'department' } })}
+      />
+    );
+  }
+
   if (!isAuthenticated || userRole !== 'department') {
-    return <Navigate to="/" replace />;
+    return <Navigate to="/login" replace state={{ from: location, preferredRole: 'department' }} />;
   }
   return <DepartmentDashboardLayout />;
 };
 
 const ParentRouteWrapper = ({ children }) => {
-  const { isAuthenticated, userRole } = useAuth();
+  const { isAuthenticated, isRestoring, authStatus, userRole, sessionNotice, retryRestore } = useAuth();
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  if (isRestoring) {
+    return <RestoringSessionView status="restoring" portalLabel="Parental Portal" />;
+  }
+
+  if (authStatus === 'network_error' && !isAuthenticated) {
+    return (
+      <RestoringSessionView
+        status="network_error"
+        portalLabel="Parental Portal"
+        notice={sessionNotice}
+        onRetry={retryRestore}
+        onReturnToLogin={() => navigate('/login', { replace: true, state: { from: location, preferredRole: 'parent' } })}
+      />
+    );
+  }
+
   if (!isAuthenticated || userRole !== 'parent') {
-    return <Navigate to="/" replace />;
+    return <Navigate to="/login" replace state={{ from: location, preferredRole: 'parent' }} />;
   }
   return children;
 };

@@ -2,15 +2,20 @@ import React, { useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { ArrowLeft, Fingerprint, Lock, ShieldCheck } from 'lucide-react';
 import { useHoiAuth } from '../../utils/HoiAuthContext';
+import RestoringSessionView from '../../components/RestoringSessionView';
 
 export default function HoiLoginPage() {
-  const { isAuthenticated, user, login, sessionNotice } = useHoiAuth();
+  const { isAuthenticated, isRestoring, user, login, sessionNotice } = useHoiAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  if (isRestoring) {
+    return <RestoringSessionView status="restoring" portalLabel="HOI Control Panel" />;
+  }
 
   if (isAuthenticated && user?.role === 'hoi') {
     const dest = location.state?.from?.pathname;

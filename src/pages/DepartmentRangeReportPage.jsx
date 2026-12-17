@@ -13,6 +13,7 @@ import {
 import { Bar, Line } from 'react-chartjs-2';
 import { Calendar as CalendarIcon, Filter, Layers, User, AlertTriangle, Loader2, ChevronLeft, ChevronRight } from 'lucide-react';
 import { api } from '../utils/api';
+import { useAuth } from '../utils/AuthContext';
 
 ChartJS.register(
   CategoryScale,
@@ -26,9 +27,16 @@ ChartJS.register(
 );
 
 export default function DepartmentRangeReportPage() {
-  const [department, setDepartment] = useState('');
+  const { user, userRole } = useAuth();
+  const [department, setDepartment] = useState(user?.department ? String(user.department).toUpperCase() : '');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
+
+  useEffect(() => {
+    if (user?.department) {
+      setDepartment(String(user.department).toUpperCase());
+    }
+  }, [user?.department]);
   
   const [isGenerating, setIsGenerating] = useState(false);
   const [reportData, setReportData] = useState(null);
@@ -187,6 +195,7 @@ export default function DepartmentRangeReportPage() {
                 type="text" 
                 value={department}
                 onChange={(e) => setDepartment(e.target.value.toUpperCase())}
+                readOnly={userRole === 'department' && Boolean(user?.department)}
                 placeholder="e.g., CSE"
                 style={{
                   width: '100%',

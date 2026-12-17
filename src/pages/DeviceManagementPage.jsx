@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { api } from '../utils/api';
+import { useAuth } from '../utils/AuthContext';
 import { useAdaptivePolling } from '../utils/useAdaptivePolling';
 import {
   Network,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 
 export default function DeviceManagementPage() {
+  const { user, userRole } = useAuth();
   const [devices, setDevices] = useState([]);
   const [classSheets, setClassSheets] = useState([]);
   const [deleteLocked, setDeleteLocked] = useState(false);
@@ -81,12 +83,10 @@ export default function DeviceManagementPage() {
   };
 
   const getAdminHeaders = () => {
-    const adminUser =
-      (typeof window !== 'undefined' && localStorage.getItem('biosync_admin_user')) || 'ADMIN';
-    const userRole =
-      (typeof window !== 'undefined' && localStorage.getItem('biosync_role')) || 'admin';
+    const adminUser = user?.username || 'ADMIN';
+    const activeRole = userRole || 'admin';
     return {
-      'X-Biosync-Role': userRole,
+      'X-Biosync-Role': activeRole,
       'X-Admin-User': adminUser,
     };
   };

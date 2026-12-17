@@ -1,6 +1,26 @@
 {
   "rewrites": [
     {
+      "source": "/admin/login",
+      "destination": "https://interoptic-nonissuable-grayce.ngrok-free.dev/admin/login"
+    },
+    {
+      "source": "/department/login",
+      "destination": "https://interoptic-nonissuable-grayce.ngrok-free.dev/department/login"
+    },
+    {
+      "source": "/parent/login",
+      "destination": "https://interoptic-nonissuable-grayce.ngrok-free.dev/parent/login"
+    },
+    {
+      "source": "/auth/:path*",
+      "destination": "https://interoptic-nonissuable-grayce.ngrok-free.dev/auth/:path*"
+    },
+    {
+      "source": "/api/hoi/v1/auth/:path*",
+      "destination": "https://interoptic-nonissuable-grayce.ngrok-free.dev/api/hoi/v1/auth/:path*"
+    },
+    {
       "source": "/(.*)",
       "destination": "/index.html"
     }

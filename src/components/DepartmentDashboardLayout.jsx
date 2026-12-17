@@ -1,16 +1,34 @@
 import React from 'react';
-import { Outlet, Navigate, useLocation } from 'react-router-dom';
+import { Outlet, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import DepartmentSidebar from './DepartmentSidebar';
+import RestoringSessionView from './RestoringSessionView';
 import { useAuth } from '../utils/AuthContext';
 import { Bell, User } from 'lucide-react';
 
 export default function DepartmentDashboardLayout() {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, isRestoring, authStatus, userRole, user, sessionNotice, retryRestore } = useAuth();
   const location = useLocation();
+  const navigate = useNavigate();
+
+  if (isRestoring) {
+    return <RestoringSessionView status="restoring" portalLabel="Department Portal" />;
+  }
+
+  if (authStatus === 'network_error' && !isAuthenticated) {
+    return (
+      <RestoringSessionView
+        status="network_error"
+        portalLabel="Department Portal"
+        notice={sessionNotice}
+        onRetry={retryRestore}
+        onReturnToLogin={() => navigate('/login', { replace: true, state: { from: location, preferredRole: 'department' } })}
+      />
+    );
+  }
 
   // Route protection
-  if (!isAuthenticated) {
-    return <Navigate to="/login" replace state={{ from: location }} />;
+  if (!isAuthenticated || userRole !== 'department') {
+    return <Navigate to="/login" replace state={{ from: location, preferredRole: 'department' }} />;
   }
 
   // Helper to get page title based on path
@@ -106,7 +124,7 @@ export default function DepartmentDashboardLayout() {
                 <User size={14} />
               </div>
               <span style={{ fontSize: '0.7rem', fontWeight: '800', color: '#fff', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                DEPT. MODERATOR
+                {user?.display_name || user?.department || 'DEPT. MODERATOR'}
               </span>
             </div>
           </div>

@@ -11,6 +11,7 @@ import {
 import { Bar } from 'react-chartjs-2';
 import { Users, UserX, UserCheck, Activity, AlertTriangle, Loader2 } from 'lucide-react';
 import { api } from '../utils/api';
+import { useAuth } from '../utils/AuthContext';
 import { useAdaptivePolling } from '../utils/useAdaptivePolling';
 
 ChartJS.register(
@@ -23,32 +24,16 @@ ChartJS.register(
 );
 
 export default function DepartmentDashboardPage() {
+  const { user } = useAuth();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
   const fetchDashboardData = useCallback(async ({ signal } = {}) => {
     try {
-      // Safely read from localStorage using the same key as login
-      const rawUser = localStorage.getItem('biosync_department_user');
-
-      if (!rawUser) {
-        throw new Error('Missing department: User not found in local storage.');
-      }
-
-      // Parse the localStorage value safely
-      let parsedUser;
-      try {
-        parsedUser = JSON.parse(rawUser);
-      } catch (parseError) {
-        throw new Error('Missing department: Invalid user format in local storage.');
-      }
-
-      // Extract department value
-      const departmentName = parsedUser?.department;
-
+      const departmentName = user?.department;
       if (!departmentName) {
-         throw new Error('Missing department: Department name not found in user data.');
+        throw new Error('Missing department assignment on active session.');
       }
 
       // Build the request path safely and encode
@@ -75,7 +60,7 @@ export default function DepartmentDashboardPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [user?.department]);
 
   const { refreshNow: refreshDeptNow } = useAdaptivePolling({
     fetcher: fetchDashboardData,

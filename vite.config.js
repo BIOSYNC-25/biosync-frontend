@@ -1,7 +1,15 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-const hostelProxy = {
+const academicTarget = process.env.ACADEMIC_DEV_PROXY_TARGET || 'http://127.0.0.1:8000'
+const academicAuthProxyEntry = {
+  target: academicTarget,
+  changeOrigin: true,
+  timeout: 0,
+  proxyTimeout: 0,
+}
+
+const proxyConfig = {
   '/__hostel_api': {
     target: process.env.HOSTEL_DEV_PROXY_TARGET || 'http://127.0.0.1:8001',
     changeOrigin: true,
@@ -23,15 +31,20 @@ const hostelProxy = {
       })
     },
   },
+  '/admin/login': academicAuthProxyEntry,
+  '/department/login': academicAuthProxyEntry,
+  '/parent/login': academicAuthProxyEntry,
+  '/auth': academicAuthProxyEntry,
+  '/api/hoi/v1/auth': academicAuthProxyEntry,
 }
 
 // https://vitejs.dev/config/
 export default defineConfig({
   plugins: [react()],
   server: {
-    proxy: hostelProxy,
+    proxy: proxyConfig,
   },
   preview: {
-    proxy: hostelProxy,
+    proxy: proxyConfig,
   },
 })

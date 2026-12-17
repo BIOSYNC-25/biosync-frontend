@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { api } from '../utils/api';
+import { useAuth } from '../utils/AuthContext';
 import {
   Layers,
   Search,
@@ -117,6 +118,7 @@ export default function AutomationDeviceSelection({
   onNotify = () => {},
   onScopeSaved = () => {},
 }) {
+  const { user, userRole } = useAuth();
   const hasValidInitialDevices = Boolean(initialData && Array.isArray(initialData.devices));
 
   const [devices, setDevices] = useState(() =>
@@ -544,15 +546,13 @@ export default function AutomationDeviceSelection({
       setScopeError('');
       setConfirmEmptyOpen(false);
 
-      const adminUser =
-        (typeof window !== 'undefined' && localStorage.getItem('biosync_admin_user')) || 'ADMIN';
-      const userRole =
-        (typeof window !== 'undefined' && localStorage.getItem('biosync_role')) || 'admin';
+      const adminUser = user?.username || 'ADMIN';
+      const activeRole = userRole || 'admin';
 
       const res = await api.request('/automation/device-scope', {
         method: 'PUT',
         headers: {
-          'X-Biosync-Role': userRole,
+          'X-Biosync-Role': activeRole,
           'X-Admin-User': adminUser,
         },
         body: JSON.stringify({

@@ -27,6 +27,29 @@ export const getAcademicHoiBaseUrl = () => {
   return 'https://interoptic-nonissuable-grayce.ngrok-free.dev';
 };
 
+export const getAcademicHoiAuthBaseUrl = () => {
+  if (typeof window !== 'undefined' && window.__BIOSYNC_API_URL__) {
+    return String(window.__BIOSYNC_API_URL__).replace(/\/+$/, '');
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.location &&
+    typeof window.location.origin === 'string' &&
+    window.location.origin.startsWith('http')
+  ) {
+    return '';
+  }
+  return getAcademicHoiBaseUrl();
+};
+
+const isHoiCookieFlagOn = () => {
+  const flag =
+    typeof import.meta !== 'undefined' && import.meta.env?.VITE_HOI_COOKIE_REFRESH_ENABLED
+      ? String(import.meta.env.VITE_HOI_COOKIE_REFRESH_ENABLED).trim().toLowerCase()
+      : '';
+  return flag === 'true' || flag === '1';
+};
+
 export class HoiApiError extends Error {
   constructor({ message, status = 0, errorCode = 'NETWORK_ERROR', retryAfter = null, correlationId = null }) {
     super(message || `Request failed (${status || 'network'})`);
@@ -60,13 +83,22 @@ export function createHoiAcademicApiClient({ getToken, refreshSession, onSession
   };
 
   const requestRaw = async (endpoint, options = {}, _retried = false) => {
-    const baseUrl = getAcademicHoiBaseUrl();
+    const cookieFlag = isHoiCookieFlagOn();
+    const isHoiAuthCookieEndpoint =
+      endpoint === '/api/hoi/v1/auth/login' ||
+      endpoint === '/api/hoi/v1/auth/refresh' ||
+      endpoint === '/api/hoi/v1/auth/logout' ||
+      endpoint === '/api/hoi/v1/auth/logout-all';
+    const baseUrl = cookieFlag && isHoiAuthCookieEndpoint ? getAcademicHoiAuthBaseUrl() : getAcademicHoiBaseUrl();
     const method = (options.method || 'GET').toUpperCase();
     const url = `${baseUrl}${endpoint}`;
     const token = !options.skipAuth && typeof getToken === 'function' ? getToken() : null;
 
     const headers = {
       'ngrok-skip-browser-warning': 'true',
+      ...(cookieFlag && isHoiAuthCookieEndpoint
+        ? { 'X-Biosync-Csrf': '1', 'X-Biosync-Cookie-Mode': '1' }
+        : {}),
       ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(options.headers || {}),
@@ -91,9 +123,7 @@ export function createHoiAcademicApiClient({ getToken, refreshSession, onSession
     const timer = setTimeout(() => controller.abort(), options.timeoutMs || timeoutMs);
 
     try {
-      const useCookieCreds =
-        String(import.meta.env?.VITE_HOI_COOKIE_REFRESH_ENABLED || '').trim().toLowerCase() === 'true' &&
-        endpoint.startsWith('/api/hoi/v1/auth/');
+      const useCookieCreds = cookieFlag && endpoint.startsWith('/api/hoi/v1/auth/');
       const res = await fetch(url, {
         method,
         headers,
@@ -107,12 +137,19 @@ export function createHoiAcademicApiClient({ getToken, refreshSession, onSession
         return { data: cached.data, status: 304, etag: cached.etag, fromCache: true };
       }
 
-      if (res.status === 401 && !options.skipAuth && !_retried && typeof refreshSession === 'function') {
+      if (res.status === 401 && !options.skipAuth && !isHoiAuthCookieEndpoint && !_retried && typeof refreshSession === 'function') {
         const refreshed = await refreshSession();
-        if (refreshed) {
+        if (refreshed === true) {
           return requestRaw(endpoint, options, true);
         }
-        if (typeof onSessionExpired === 'function') {
+        if (refreshed === 'network_error') {
+          throw new HoiApiError({
+            message: 'Unable to renew HOI session due to temporary network interruption.',
+            status: 0,
+            errorCode: 'NETWORK_ERROR',
+          });
+        }
+        if (!options.skipUnauthorizedHandler && typeof onSessionExpired === 'function') {
           onSessionExpired('Your HOI session has expired. Please sign in again.');
         }
       }

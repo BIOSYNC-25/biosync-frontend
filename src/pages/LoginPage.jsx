@@ -8,28 +8,28 @@ import { LogIn, Fingerprint, ChevronDown, ArrowLeft } from 'lucide-react';
 
 export default function LoginPage() {
   const location = useLocation();
-  const [role, setRole] = useState(
-    location.state?.preferredRole === 'hostel_admin'
-      ? 'hostel_admin'
-      : location.state?.preferredRole === 'hoi'
-        ? 'hoi'
-        : 'admin'
-  ); // 'admin' | 'hostel_admin' | 'hoi' | 'department' | 'parent'
+  const [role, setRole] = useState(() => {
+    const pref = location.state?.preferredRole;
+    if (['admin', 'hostel_admin', 'hoi', 'department', 'parent'].includes(pref)) {
+      return pref;
+    }
+    return 'admin';
+  }); // 'admin' | 'hostel_admin' | 'hoi' | 'department' | 'parent'
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  
-  const { login } = useAuth();
+
+  const auth = useAuth();
+  const { login } = auth;
   const hostelAuth = useHostelAuth();
   const hoiAuth = useHoiAuth();
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (location.state?.preferredRole === 'hostel_admin') {
-      setRole('hostel_admin');
-    } else if (location.state?.preferredRole === 'hoi') {
-      setRole('hoi');
+    const pref = location.state?.preferredRole;
+    if (['admin', 'hostel_admin', 'hoi', 'department', 'parent'].includes(pref)) {
+      setRole(pref);
     }
   }, [location.state]);
 
@@ -71,36 +71,48 @@ export default function LoginPage() {
     }
 
     try {
+      const nextPath = location.state?.from?.pathname;
       if (role === 'admin') {
-        const response = await api.post('/admin/login', { username, password }, { skipAuth: true });
+        const response = await api.post('/admin/login', { username, password }, { skipAuth: true, credentials: 'include' });
         if (!response?.access_token) {
           throw new Error('Missing portal authorization token.');
         }
+        const adminProfile = response.user || { role: 'admin', username, display_name: username };
         setPassword('');
-        login(role, response.access_token);
-        navigate('/');
+        login(role, response.access_token, adminProfile, response.expires_at_utc, response.session_expires_at_utc);
+        const safeAdminPaths = ['/', '/combine', '/report', '/automation', '/devices', '/integrity', '/data-management'];
+        const target = nextPath && safeAdminPaths.includes(nextPath) ? nextPath : '/';
+        navigate(target, { replace: true });
       } else if (role === 'department') {
-        const response = await api.post('/department/login', { username, password }, { skipAuth: true });
+        const response = await api.post('/department/login', { username, password }, { skipAuth: true, credentials: 'include' });
         if (!response?.access_token) {
           throw new Error('Missing department authorization token.');
         }
-        localStorage.setItem('biosync_department_user', JSON.stringify({
+        const deptProfile = response.user || {
           role: response?.role || 'department',
           department: response?.department || '',
-          display_name: response?.display_name || '',
+          display_name: response?.display_name || response?.department || '',
           username,
-        }));
+        };
         setPassword('');
-        login(role, response.access_token);
-        navigate('/department/dashboard');
+        login(role, response.access_token, deptProfile, response.expires_at_utc, response.session_expires_at_utc);
+        const target = nextPath && nextPath.startsWith('/department') ? nextPath : '/department/dashboard';
+        navigate(target, { replace: true });
       } else if (role === 'parent') {
-        const response = await api.post('/parent/login', { username, password }, { skipAuth: true });
+        const response = await api.post('/parent/login', { username, password }, { skipAuth: true, credentials: 'include' });
         if (!response?.access_token) {
           throw new Error('Missing parental authorization token.');
         }
+        const parentProfile = response.user || {
+          role: 'parent',
+          username,
+          bound_reg_no: response?.bound_reg_no || null,
+          display_name: username,
+        };
         setPassword('');
-        login(role, response.access_token);
-        navigate('/parent/dashboard');
+        login(role, response.access_token, parentProfile, response.expires_at_utc, response.session_expires_at_utc);
+        const target = nextPath && nextPath.startsWith('/parent') ? nextPath : '/parent/dashboard';
+        navigate(target, { replace: true });
       } else {
         throw new Error('Unsupported terminal role.');
       }
@@ -197,7 +209,10 @@ export default function LoginPage() {
         </div>
 
         <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-          {(error || (role === 'hostel_admin' && hostelAuth.sessionNotice) || (role === 'hoi' && hoiAuth.sessionNotice)) && (
+          {(error ||
+            (role === 'hostel_admin' && hostelAuth.sessionNotice) ||
+            (role === 'hoi' && hoiAuth.sessionNotice) ||
+            (['admin', 'department', 'parent'].includes(role) && auth.sessionNotice)) && (
             <div style={{ 
               padding: '0.75rem', 
               background: '#2a0000', 
@@ -208,7 +223,12 @@ export default function LoginPage() {
               textTransform: 'uppercase',
               letterSpacing: '0.05em'
             }}>
-              {error || (role === 'hostel_admin' ? hostelAuth.sessionNotice : hoiAuth.sessionNotice)}
+              {error ||
+                (role === 'hostel_admin'
+                  ? hostelAuth.sessionNotice
+                  : role === 'hoi'
+                    ? hoiAuth.sessionNotice
+                    : auth.sessionNotice)}
             </div>
           )}
           

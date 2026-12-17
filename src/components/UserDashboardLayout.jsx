@@ -1,17 +1,34 @@
 import React, { useState } from 'react';
 import { Outlet, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import UserSidebar from './UserSidebar';
+import RestoringSessionView from './RestoringSessionView';
 import { useAuth } from '../utils/AuthContext';
 import { Bell, LogOut, UserCircle, Menu } from 'lucide-react';
 
 export default function UserDashboardLayout() {
-  const { isAuthenticated, logout } = useAuth();
+  const { isAuthenticated, isRestoring, authStatus, userRole, user, sessionNotice, retryRestore, logout } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
-  if (!isAuthenticated) {
-    return <Navigate to="/login" replace state={{ from: location }} />;
+  if (isRestoring) {
+    return <RestoringSessionView status="restoring" portalLabel="Department Analytics Portal" />;
+  }
+
+  if (authStatus === 'network_error' && !isAuthenticated) {
+    return (
+      <RestoringSessionView
+        status="network_error"
+        portalLabel="Department Analytics Portal"
+        notice={sessionNotice}
+        onRetry={retryRestore}
+        onReturnToLogin={() => navigate('/login', { replace: true, state: { from: location, preferredRole: 'department' } })}
+      />
+    );
+  }
+
+  if (!isAuthenticated || !['admin', 'department'].includes(userRole)) {
+    return <Navigate to="/login" replace state={{ from: location, preferredRole: 'department' }} />;
   }
 
   const handleLogout = () => {
@@ -115,7 +132,7 @@ export default function UserDashboardLayout() {
               </div>
               <div style={{ display: 'flex', flexDirection: 'column' }}>
                 <span style={{ fontSize: '0.8rem', fontWeight: '700', color: '#fff', lineHeight: 1.2 }}>
-                  Computer Science
+                  {user?.display_name || user?.department || 'Department'}
                 </span>
                 <span style={{ fontSize: '0.68rem', color: '#9ca3af', fontWeight: '500' }}>
                   Department User
