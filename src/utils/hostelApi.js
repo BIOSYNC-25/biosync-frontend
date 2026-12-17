@@ -128,6 +128,7 @@ const createAbortError = () => {
 
 export function createHostelApiClient({
   getToken,
+  refreshSession,
   onUnauthorized,
   defaultTimeoutMs = 15000,
 } = {}) {
@@ -278,7 +279,8 @@ export function createHostelApiClient({
     headers,
     signal,
     resourceKey,
-    bypassEtag
+    bypassEtag,
+    _retried = false
   ) => {
     const url = `${baseUrl}${endpoint}`;
     const method = String(options.method || 'GET').toUpperCase();
@@ -322,11 +324,15 @@ export function createHostelApiClient({
       }
     }
 
+    const requestCredentials =
+      options.credentials || (endpoint.startsWith('/api/auth/') ? 'include' : 'same-origin');
+
     try {
       const response = await fetch(url, {
         method,
         body: options.body,
         headers: requestHeaders,
+        credentials: requestCredentials,
         cache: 'no-store',
         signal: controller.signal,
       });
@@ -415,6 +421,33 @@ export function createHostelApiClient({
           retryAfter,
           endpoint,
         });
+
+        if (
+          response.status === 401 &&
+          !options.skipAuth &&
+          !endpoint.startsWith('/api/auth/') &&
+          !_retried &&
+          typeof refreshSession === 'function'
+        ) {
+          const restored = await refreshSession();
+          if (restored) {
+            const freshToken = typeof getToken === 'function' ? getToken() : null;
+            const retryHeaders = { ...headers };
+            if (freshToken) {
+              retryHeaders.Authorization = `Bearer ${freshToken}`;
+            }
+            return executeSingleRequest(
+              baseUrl,
+              endpoint,
+              options,
+              retryHeaders,
+              signal,
+              resourceKey,
+              true,
+              true
+            );
+          }
+        }
 
         if (response.status === 401 && !options.skipUnauthorizedHandler && typeof onUnauthorized === 'function') {
           clearCache();
@@ -505,6 +538,7 @@ export function createHostelApiClient({
 
     const headers = {
       'ngrok-skip-browser-warning': 'true',
+      ...(endpoint === '/api/auth/refresh' ? { 'X-Biosync-Csrf': '1' } : {}),
       ...(isFormData || isBinary || options.body === undefined ? {} : { 'Content-Type': 'application/json' }),
       ...(token && !options.skipAuth ? { Authorization: `Bearer ${token}` } : {}),
       ...options.headers,
@@ -611,7 +645,26 @@ export function createHostelApiClient({
     invalidateCategories,
     openEventStream: async ({ lastEventId = null, signal } = {}) => {
       const baseUrl = getHostelBaseUrl();
-      const token = typeof getToken === 'function' ? getToken() : null;
+      const attemptStream = async (tok) => {
+        const headers = {
+          Accept: 'text/event-stream',
+          Authorization: `Bearer ${tok}`,
+          'ngrok-skip-browser-warning': 'true',
+          ...(lastEventId !== null && lastEventId !== undefined ? { 'Last-Event-ID': String(lastEventId) } : {}),
+        };
+        return fetch(`${baseUrl}/api/events/stream`, {
+          method: 'GET',
+          headers,
+          cache: 'no-store',
+          signal,
+        });
+      };
+
+      let token = typeof getToken === 'function' ? getToken() : null;
+      if (!token && typeof refreshSession === 'function') {
+        const ok = await refreshSession();
+        if (ok) token = typeof getToken === 'function' ? getToken() : null;
+      }
       if (!token) {
         throw new HostelApiError({
           message: 'Hostel authentication session is not active.',
@@ -620,18 +673,16 @@ export function createHostelApiClient({
           endpoint: '/api/events/stream',
         });
       }
-      const headers = {
-        Accept: 'text/event-stream',
-        Authorization: `Bearer ${token}`,
-        'ngrok-skip-browser-warning': 'true',
-        ...(lastEventId !== null && lastEventId !== undefined ? { 'Last-Event-ID': String(lastEventId) } : {}),
-      };
-      const response = await fetch(`${baseUrl}/api/events/stream`, {
-        method: 'GET',
-        headers,
-        cache: 'no-store',
-        signal,
-      });
+      let response = await attemptStream(token);
+      if (response.status === 401 && typeof refreshSession === 'function') {
+        const refreshed = await refreshSession();
+        if (refreshed) {
+          const freshTok = typeof getToken === 'function' ? getToken() : null;
+          if (freshTok) {
+            response = await attemptStream(freshTok);
+          }
+        }
+      }
       if (response.status === 401 && typeof onUnauthorized === 'function') {
         clearCache();
         onUnauthorized(

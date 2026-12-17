@@ -17,11 +17,23 @@ import {
  */
 const HoiAuthContext = createContext(null);
 
+export const isHoiCookieRefreshEnabled = () => {
+  const flag =
+    typeof import.meta !== 'undefined' && import.meta.env?.VITE_HOI_COOKIE_REFRESH_ENABLED
+      ? String(import.meta.env.VITE_HOI_COOKIE_REFRESH_ENABLED).trim().toLowerCase()
+      : '';
+  return flag === 'true' || flag === '1';
+};
+
 export const HoiAuthProvider = ({ children }) => {
   const academicTokenRef = useRef(null);
   const hostelTokenRef = useRef(null);
   const refreshTokenRef = useRef(null);
   const refreshPromiseRef = useRef(null);
+  const shouldRestoreHoiOnBoot =
+    typeof window !== 'undefined' &&
+    Boolean(window.location?.pathname?.startsWith('/hoi')) &&
+    isHoiCookieRefreshEnabled();
 
   const syncBaselineRef = useRef({
     attendanceRev: null,
@@ -42,6 +54,7 @@ export const HoiAuthProvider = ({ children }) => {
   const broadcastRef = useRef(null);
 
   const [sessionState, setSessionState] = useState({
+    isRestoring: shouldRestoreHoiOnBoot,
     isAuthenticated: false,
     user: null,
     accessExpiresAtUtc: null,
@@ -106,6 +119,7 @@ export const HoiAuthProvider = ({ children }) => {
       lastRevision: null,
     });
     setSessionState({
+      isRestoring: false,
       isAuthenticated: false,
       user: null,
       accessExpiresAtUtc: null,
@@ -116,8 +130,14 @@ export const HoiAuthProvider = ({ children }) => {
     });
   }, []);
 
-  const refreshSession = useCallback(async () => {
-    if (!refreshTokenRef.current) return false;
+  const refreshSession = useCallback(async ({ allowCookieRestore = false } = {}) => {
+    const useCookieMode = isHoiCookieRefreshEnabled();
+    if (!refreshTokenRef.current && !(allowCookieRestore && useCookieMode)) {
+      if (allowCookieRestore) {
+        setSessionState((prev) => ({ ...prev, isRestoring: false }));
+      }
+      return false;
+    }
     if (refreshPromiseRef.current) {
       return refreshPromiseRef.current;
     }
@@ -126,20 +146,27 @@ export const HoiAuthProvider = ({ children }) => {
       try {
         const res = await fetch(`${baseUrl}/api/hoi/v1/auth/refresh`, {
           method: 'POST',
+          ...(useCookieMode ? { credentials: 'include' } : {}),
           headers: {
             'Content-Type': 'application/json',
             'ngrok-skip-browser-warning': 'true',
           },
-          body: JSON.stringify({ refresh_token: refreshTokenRef.current }),
+          body: JSON.stringify(
+            refreshTokenRef.current ? { refresh_token: refreshTokenRef.current } : {}
+          ),
           cache: 'no-store',
         });
-        if (!res.ok) return false;
+        if (!res.ok) {
+          setSessionState((prev) => ({ ...prev, isRestoring: false }));
+          return false;
+        }
         const data = await res.json();
         academicTokenRef.current = data.academic_token;
         hostelTokenRef.current = data.hostel_token;
-        refreshTokenRef.current = data.refresh_token;
+        refreshTokenRef.current = data.refresh_token || null;
         setSessionState((prev) => ({
           ...prev,
+          isRestoring: false,
           isAuthenticated: true,
           user: data.user || prev.user,
           accessExpiresAtUtc: data.access_expires_at_utc || prev.accessExpiresAtUtc,
@@ -147,6 +174,7 @@ export const HoiAuthProvider = ({ children }) => {
         }));
         return true;
       } catch {
+        setSessionState((prev) => ({ ...prev, isRestoring: false }));
         return false;
       } finally {
         refreshPromiseRef.current = null;
@@ -155,6 +183,12 @@ export const HoiAuthProvider = ({ children }) => {
     refreshPromiseRef.current = run;
     return run;
   }, []);
+
+  useEffect(() => {
+    if (!shouldRestoreHoiOnBoot) return undefined;
+    refreshSession({ allowCookieRestore: true });
+    return undefined;
+  }, [shouldRestoreHoiOnBoot, refreshSession]);
 
   const academicApi = useMemo(
     () =>
@@ -238,6 +272,7 @@ export const HoiAuthProvider = ({ children }) => {
           : 'pending_integration'
       );
       setSessionState({
+        isRestoring: false,
         isAuthenticated: true,
         user: meResp.user,
         accessExpiresAtUtc: resp.access_expires_at_utc || null,
@@ -803,6 +838,8 @@ export const HoiAuthProvider = ({ children }) => {
 
   const value = useMemo(
     () => ({
+      isRestoring: Boolean(sessionState.isRestoring),
+      cookieRefreshEnabled: isHoiCookieRefreshEnabled(),
       isAuthenticated: sessionState.isAuthenticated,
       user: sessionState.user,
       accessExpiresAtUtc: sessionState.accessExpiresAtUtc,

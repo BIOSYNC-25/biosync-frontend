@@ -87,7 +87,7 @@ const PRESERVED_ROUTE_LABELS = {
 };
 
 export default function HostelDashboardLayout() {
-  const { isAuthenticated, admin, baseUrl, recentAuthSecondsRemaining } = useHostelAuth();
+  const { isAuthenticated, isRestoring, admin, baseUrl, recentAuthSecondsRemaining } = useHostelAuth();
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [reauthLeft, setReauthLeft] = useState(() => recentAuthSecondsRemaining());
@@ -98,6 +98,42 @@ export default function HostelDashboardLayout() {
     const id = setInterval(tick, 10000);
     return () => clearInterval(id);
   }, [recentAuthSecondsRemaining]);
+
+  if (isRestoring) {
+    return (
+      <div
+        className="admin-theme hostel-shell"
+        style={{
+          minHeight: '100vh',
+          background: '#000',
+          color: '#e5e5e5',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '2rem',
+        }}
+      >
+        <div
+          style={{
+            background: '#141414',
+            border: '1px solid #262626',
+            borderRadius: '4px',
+            padding: '1.75rem 2.25rem',
+            textAlign: 'center',
+            maxWidth: '420px',
+            width: '100%',
+          }}
+        >
+          <div style={{ fontSize: '0.8rem', fontWeight: 900, letterSpacing: '0.14em', color: '#fff' }}>
+            AUTHENTICATION RESTORING
+          </div>
+          <div style={{ fontSize: '0.72rem', color: '#888', marginTop: '0.5rem', fontFamily: 'monospace' }}>
+            Verifying active Hostel administrator session...
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!isAuthenticated || admin?.role !== 'hostel_admin') {
     return <Navigate to="/login" replace state={{ from: location, preferredRole: 'hostel_admin' }} />;

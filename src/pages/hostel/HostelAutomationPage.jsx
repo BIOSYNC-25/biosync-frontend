@@ -236,6 +236,7 @@ export default function HostelAutomationPage() {
   const [scopeFeedback, setScopeFeedback] = useState(null);
   const [staleTelemetry, setStaleTelemetry] = useState(false);
   const [refreshingTelemetry, setRefreshingTelemetry] = useState(false);
+  const [lastRefreshedLabel, setLastRefreshedLabel] = useState(null);
   const [bootstrapConfirmed, setBootstrapConfirmed] = useState(false);
 
   const isMountedRef = useRef(true);
@@ -286,8 +287,8 @@ export default function HostelAutomationPage() {
   }, [hostelApi, applyServerConfig]);
 
   const fetchAutomationStatus = useCallback(
-    async ({ signal } = {}) => {
-      const nextTelemetry = await hostelApi.get('/api/automation/status', { signal });
+    async ({ signal, bypassEtag = false } = {}) => {
+      const nextTelemetry = await hostelApi.get('/api/automation/status', { signal, bypassEtag });
       if (!isMountedRef.current) return nextTelemetry;
       telemetryRef.current = nextTelemetry;
       setTelemetry(nextTelemetry);
@@ -688,8 +689,24 @@ export default function HostelAutomationPage() {
 
   const handleManualStatusRefresh = async () => {
     setRefreshingTelemetry(true);
-    await refreshTelemetryOnly();
-    setRefreshingTelemetry(false);
+    try {
+      await fetchAutomationStatus({ bypassEtag: true });
+      if (isMountedRef.current) {
+        setLastRefreshedLabel(
+          new Date().toLocaleTimeString('en-US', {
+            timeZone: 'Asia/Kolkata',
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+            hour12: true,
+          })
+        );
+      }
+    } catch {
+      if (isMountedRef.current) setStaleTelemetry(true);
+    } finally {
+      if (isMountedRef.current) setRefreshingTelemetry(false);
+    }
   };
 
   const healthTone = (telemetry?.health_state || 'healthy').toLowerCase();
@@ -1933,14 +1950,20 @@ export default function HostelAutomationPage() {
                 fontSize: '0.68rem',
                 fontWeight: 800,
                 padding: '0.28rem 0.65rem',
-                cursor: 'pointer',
+                cursor: refreshingTelemetry ? 'wait' : 'pointer',
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '0.35rem',
+                minWidth: '92px',
+                justifyContent: 'center',
               }}
+              title={lastRefreshedLabel ? `Last refreshed ${lastRefreshedLabel} IST` : 'Refresh automation telemetry'}
             >
-              <RefreshCw size={12} />
-              REFRESH
+              <RefreshCw
+                size={12}
+                style={refreshingTelemetry ? { animation: 'spin 0.9s linear infinite' } : undefined}
+              />
+              {refreshingTelemetry ? 'REFRESHING' : lastRefreshedLabel ? 'REFRESHED' : 'REFRESH'}
             </button>
           </div>
         </div>

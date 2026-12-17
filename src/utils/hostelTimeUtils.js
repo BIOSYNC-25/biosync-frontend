@@ -271,6 +271,91 @@ export function mapPrepLifecycleLabel(dailyPrep) {
   return PREP_LIFECYCLE_LABELS[raw] || raw.replace(/_/g, ' ');
 }
 
+export function formatPrepModeLabel(rawMode) {
+  const raw = String(rawMode || '').trim();
+  if (!raw) return 'SCHEDULED PREPARATION';
+  const upper = raw.toUpperCase();
+  if (upper === 'SCHEDULED') return 'SCHEDULED PREPARATION';
+  return upper;
+}
+
+export function computeClockSkewMs(serverNowIso, clientNowMs = Date.now()) {
+  if (!serverNowIso) return 0;
+  const serverMs = Date.parse(String(serverNowIso).trim());
+  if (!Number.isFinite(serverMs)) return 0;
+  return serverMs - clientNowMs;
+}
+
+export function computeRemainingSeconds(targetIso, clockSkewMs = 0, clientNowMs = Date.now()) {
+  if (!targetIso) return null;
+  const targetMs = Date.parse(String(targetIso).trim());
+  if (!Number.isFinite(targetMs)) return null;
+  const effectiveNowMs = clientNowMs + (Number.isFinite(clockSkewMs) ? clockSkewMs : 0);
+  return Math.max(0, Math.ceil((targetMs - effectiveNowMs) / 1000));
+}
+
+export function formatCountdownHhMmSs(totalSeconds) {
+  if (totalSeconds === null || totalSeconds === undefined || !Number.isFinite(Number(totalSeconds))) {
+    return '—';
+  }
+  const s = Math.max(0, Math.floor(Number(totalSeconds)));
+  const days = Math.floor(s / 86400);
+  const remDay = s % 86400;
+  const hours = Math.floor(remDay / 3600);
+  const minutes = Math.floor((remDay % 3600) / 60);
+  const secs = remDay % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  if (days > 0) {
+    return `${days}d ${String(hours).padStart(2, '0')}:${mm}:${ss}`;
+  }
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
+}
+
+export function formatCountdownReadable(totalSeconds) {
+  if (totalSeconds === null || totalSeconds === undefined || !Number.isFinite(Number(totalSeconds))) {
+    return '—';
+  }
+  const s = Math.max(0, Math.floor(Number(totalSeconds)));
+  const days = Math.floor(s / 86400);
+  const remDay = s % 86400;
+  const hours = Math.floor(remDay / 3600);
+  const minutes = Math.floor((remDay % 3600) / 60);
+  const secs = remDay % 60;
+  if (days > 0) return `In ${days}d ${hours}h ${minutes}m`;
+  if (hours > 0) return `In ${hours}h ${minutes}m ${secs}s`;
+  if (minutes > 0) return `In ${minutes}m ${secs}s`;
+  return `In ${secs}s`;
+}
+
+export function formatIstDateTimeAmPm(value, { includeSeconds = false } = {}) {
+  if (!value) return '—';
+  try {
+    const dt = new Date(value);
+    if (Number.isNaN(dt.getTime())) return String(value);
+    const datePart = dt.toLocaleDateString('en-US', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'short',
+      month: 'short',
+      day: '2-digit',
+      year: 'numeric',
+    });
+    const timePart = dt.toLocaleTimeString('en-US', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      ...(includeSeconds ? { second: '2-digit' } : {}),
+      hour12: true,
+    });
+    return `${datePart} · ${timePart} IST`;
+  } catch {
+    return String(value);
+  }
+}
+
 export function reconcilePunchCounters(summaryOrExec) {
   const s = summaryOrExec || {};
   const newlyMatched = Number(s.newly_matched_punches ?? 0);

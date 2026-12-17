@@ -7,16 +7,24 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   History,
   Info,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
 import {
+  computeClockSkewMs,
+  computeRemainingSeconds,
+  formatCountdownHhMmSs,
+  formatCountdownReadable,
   formatHhmmAmPm,
   formatIstAmPm,
+  formatIstDateTimeAmPm,
   formatIstTimeAmPm,
+  formatPrepModeLabel,
   mapPrepLifecycleLabel,
   reconcilePunchCounters,
 } from '../utils/hostelTimeUtils';
@@ -160,9 +168,39 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
   const [historySearch, setHistorySearch] = useState('');
   const [neverFetchedSearch, setNeverFetchedSearch] = useState('');
   const [expandedKeys, setExpandedKeys] = useState({});
+  const [queueFilter, setQueueFilter] = useState('all');
+  const [showQueueDetails, setShowQueueDetails] = useState(true);
+  const [tickNowMs, setTickNowMs] = useState(() => Date.now());
 
   const safeStatus = telemetry || {};
   const counts = safeStatus.device_counts || {};
+  const nextRegular = safeStatus.next_regular_execution || {};
+  const nextRecovery = safeStatus.next_recovery_execution || {};
+  const recReconciliation = safeStatus.recovery_reconciliation || {};
+  const slotLifecycle = safeStatus.slot_lifecycle || {};
+  const recoveryQueueDetails = useMemo(
+    () => (Array.isArray(safeStatus.recovery_queue_details) ? safeStatus.recovery_queue_details : []),
+    [safeStatus.recovery_queue_details]
+  );
+  const clockSkewMs = useMemo(
+    () => computeClockSkewMs(safeStatus.server_now_iso || safeStatus.telemetry_generated_at, Date.now()),
+    [safeStatus.server_now_iso, safeStatus.telemetry_generated_at]
+  );
+  const regularTargetIso = nextRegular.scheduled_at || safeStatus.next_scheduled_run || null;
+  const recoveryTargetIso = nextRecovery.next_recovery_at || null;
+  const hasLiveCountdownTarget = Boolean(regularTargetIso || recoveryTargetIso);
+
+  useEffect(() => {
+    if (!hasLiveCountdownTarget) return undefined;
+    setTickNowMs(Date.now());
+    const id = setInterval(() => {
+      setTickNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(id);
+  }, [hasLiveCountdownTarget, regularTargetIso, recoveryTargetIso]);
+
+  const regularCountdownSecs = computeRemainingSeconds(regularTargetIso, clockSkewMs, tickNowMs);
+  const recoveryCountdownSecs = computeRemainingSeconds(recoveryTargetIso, clockSkewMs, tickNowMs);
   const executionHistory = useMemo(
     () => (Array.isArray(safeStatus.execution_history) ? safeStatus.execution_history : []),
     [safeStatus.execution_history]
@@ -222,11 +260,21 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
   const dailyPrep = safeStatus.daily_preparation || {};
 
   const nextRunLabel = useMemo(() => {
-    if (safeStatus.catchup_due_at) return formatTimeOnlyIst(safeStatus.catchup_due_at);
+    if (safeStatus.catchup_due_at) return formatIstDateTimeAmPm(safeStatus.catchup_due_at);
     if (config && config.requested_enabled === false) return 'Disabled';
-    if (safeStatus.next_scheduled_run) return formatTimeOnlyIst(safeStatus.next_scheduled_run);
+    if (regularTargetIso) return formatIstDateTimeAmPm(regularTargetIso);
     return configuredSlots.length > 0 ? `${formatHhmmAmPm(configuredSlots[0])} IST` : 'Not Scheduled';
-  }, [safeStatus.catchup_due_at, safeStatus.next_scheduled_run, config, configuredSlots]);
+  }, [safeStatus.catchup_due_at, regularTargetIso, config, configuredSlots]);
+
+  const filteredRecoveryQueue = useMemo(() => {
+    if (queueFilter === 'current_day') {
+      return recoveryQueueDetails.filter((item) => item.scope_kind === 'CURRENT_DAY');
+    }
+    if (queueFilter === 'historical') {
+      return recoveryQueueDetails.filter((item) => item.scope_kind === 'HISTORICAL');
+    }
+    return recoveryQueueDetails;
+  }, [recoveryQueueDetails, queueFilter]);
 
   const latestPunches = useMemo(() => reconcilePunchCounters(latestExecution), [latestExecution]);
   const selectedPunches = useMemo(() => reconcilePunchCounters(selectedExecution), [selectedExecution]);
@@ -380,7 +428,7 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                 textTransform: 'uppercase',
               }}
             >
-              {dailyPrep.preparation_mode || 'Scheduled'}
+              {formatPrepModeLabel(dailyPrep.preparation_mode)}
             </span>
             <span
               style={{
@@ -645,6 +693,136 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
             </p>
           </div>
 
+          {/* Separated Regular & Recovery Schedule Timing Cards */}
+          <div
+            data-testid="execution-countdown-grid"
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))',
+              gap: '0.85rem',
+            }}
+          >
+            <div data-testid="next-regular-execution-card" style={CLICKABLE_CARD_STYLE}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <span style={{ fontSize: '0.64rem', color: '#888', fontWeight: 900, letterSpacing: '0.07em' }}>
+                  NEXT REGULAR EXECUTION
+                </span>
+                <StatusPill status={nextRegular.status || (config?.requested_enabled === false ? 'DISABLED' : 'SCHEDULED')} />
+              </div>
+              <div style={{ fontSize: '1.05rem', fontWeight: 900, color: '#fff', fontFamily: 'monospace', marginTop: '0.45rem' }}>
+                {nextRegular.status === 'DISABLED' || config?.requested_enabled === false
+                  ? 'SCHEDULED AUTOMATION DISABLED'
+                  : regularTargetIso
+                  ? formatIstDateTimeAmPm(regularTargetIso)
+                  : 'NOT SCHEDULED'}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.4rem', marginTop: '0.45rem', fontSize: '0.68rem', fontFamily: 'monospace' }}>
+                <span style={{ color: '#60a5fa', fontWeight: 800 }}>
+                  {regularTargetIso && config?.requested_enabled !== false && regularCountdownSecs !== null
+                    ? `${formatCountdownReadable(regularCountdownSecs)} (${formatCountdownHhMmSs(regularCountdownSecs)})`
+                    : nextRegular.reason || 'IST SCHEDULE CLOCK'}
+                </span>
+                {(nextRegular.next_preparation_at || dailyPrep.next_preparation_at) && (
+                  <span style={{ color: '#9ca3af' }}>
+                    Prep ({dailyPrep.lead_minutes ?? 5}m prior): {formatIstDateTimeAmPm(nextRegular.next_preparation_at || dailyPrep.next_preparation_at)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div
+              data-testid="next-recovery-execution-card"
+              style={{
+                ...CLICKABLE_CARD_STYLE,
+                border:
+                  nextRecovery.state === 'BUDGET_EXHAUSTED'
+                    ? '1px solid #78350f'
+                    : nextRecovery.active
+                    ? '1px solid #1e3a8a'
+                    : '1px solid #222',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <span style={{ fontSize: '0.64rem', color: '#888', fontWeight: 900, letterSpacing: '0.07em', display: 'inline-flex', alignItems: 'center', gap: '0.35rem' }}>
+                  <RotateCcw size={12} color="#60a5fa" /> NEXT RECOVERY EXECUTION
+                </span>
+                <StatusPill status={nextRecovery.state || 'IDLE'} />
+              </div>
+
+              {nextRecovery.state === 'WAITING_FOR_RETRY' && recoveryTargetIso ? (
+                <>
+                  <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.45rem' }}>
+                    <span style={{ fontSize: '1.02rem', fontWeight: 900, color: '#fff', fontFamily: 'monospace' }}>
+                      {formatIstDateTimeAmPm(recoveryTargetIso, { includeSeconds: true })}
+                    </span>
+                    <span
+                      data-testid="recovery-live-countdown"
+                      style={{
+                        fontSize: '1.1rem',
+                        fontWeight: 900,
+                        color: recoveryCountdownSecs === 0 ? '#fbbf24' : '#60a5fa',
+                        fontFamily: 'monospace',
+                      }}
+                    >
+                      {recoveryCountdownSecs === 0
+                        ? 'DUE NOW'
+                        : formatCountdownHhMmSs(recoveryCountdownSecs)}
+                    </span>
+                  </div>
+                  <div style={{ marginTop: '0.4rem', fontSize: '0.67rem', fontFamily: 'monospace', color: '#d1d5db' }}>
+                    {recoveryCountdownSecs === 0
+                      ? 'Retry due — waiting for active operation'
+                      : `${formatCountdownReadable(recoveryCountdownSecs)} · Recovery Cycle ${nextRecovery.recovery_cycle_number || 1} of ${nextRecovery.max_recovery_cycles || maxRetryBudget} · ${nextRecovery.pending_device_count ?? 0} device(s) pending`}
+                  </div>
+                </>
+              ) : nextRecovery.state === 'RETRYING' ? (
+                <>
+                  <div style={{ fontSize: '1.02rem', fontWeight: 900, color: '#60a5fa', fontFamily: 'monospace', marginTop: '0.45rem' }}>
+                    EXECUTING RECOVERY CYCLE {nextRecovery.recovery_cycle_number || 1} OF {nextRecovery.max_recovery_cycles || maxRetryBudget}
+                  </div>
+                  <div style={{ marginTop: '0.4rem', fontSize: '0.67rem', fontFamily: 'monospace', color: '#d1d5db' }}>
+                    Retrying {nextRecovery.pending_device_count ?? 0} pending device(s): {(nextRecovery.pending_device_names || []).join(', ') || 'Pending'}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div style={{ fontSize: '0.96rem', fontWeight: 900, color: nextRecovery.state === 'BUDGET_EXHAUSTED' ? '#fbbf24' : nextRecovery.state === 'COMPLETED' ? '#4ade80' : '#d1d5db', fontFamily: 'monospace', marginTop: '0.45rem' }}>
+                    {nextRecovery.state === 'BUDGET_EXHAUSTED'
+                      ? `RETRY BUDGET EXHAUSTED (${nextRecovery.recovery_cycles_used ?? retriesUsed}/${nextRecovery.max_recovery_cycles || maxRetryBudget} USED)`
+                      : nextRecovery.state === 'PAUSED_DISABLED'
+                      ? 'OFFLINE RECOVERY DISABLED'
+                      : nextRecovery.state === 'COMPLETED'
+                      ? 'ALL PENDING DEVICES RECOVERED'
+                      : nextRecovery.state === 'RETRY_DUE' || nextRecovery.state === 'WAITING_FOR_LOCK'
+                      ? (nextRecovery.delay_or_blocking_reason || 'RETRY DUE — WAITING FOR LOCK')
+                      : 'NO ACTIVE RECOVERY PENDING'}
+                  </div>
+                  <div style={{ marginTop: '0.4rem', fontSize: '0.67rem', fontFamily: 'monospace', color: '#9ca3af' }}>
+                    {nextRecovery.delay_or_blocking_reason
+                      ? nextRecovery.delay_or_blocking_reason
+                      : (nextRecovery.pending_device_count ?? 0) > 0
+                      ? `${nextRecovery.pending_device_count} pending today: ${(nextRecovery.pending_device_names || []).join(', ')}`
+                      : `Interval ${nextRecovery.recovery_interval_minutes ?? config?.recovery_interval_minutes ?? 5}m · Budget ${recReconciliation.recovery_cycles_used ?? retriesUsed}/${recReconciliation.max_recovery_cycles ?? maxRetryBudget}`}
+                  </div>
+                </>
+              )}
+
+              {(nextRecovery.pending_device_names?.length > 0 || nextRecovery.original_scheduled_slot) && (
+                <div style={{ marginTop: '0.35rem', paddingTop: '0.35rem', borderTop: '1px solid #1b1b1b', fontSize: '0.62rem', fontFamily: 'monospace', color: '#888', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '0.4rem' }}>
+                  <span>
+                    Target: {nextRecovery.target_date || safeStatus.current_work_date || '—'}
+                    {nextRecovery.original_scheduled_slot ? ` (${formatHhmmAmPm(nextRecovery.original_scheduled_slot)})` : ''}
+                  </span>
+                  {nextRecovery.pending_device_names?.length > 0 && (
+                    <span style={{ color: '#fbbf24' }}>
+                      Pending ({nextRecovery.pending_device_count ?? nextRecovery.pending_device_names.length}): {nextRecovery.pending_device_names.join(', ')}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
           {/* 4x2 Academic Daily Coverage Summary Cards */}
           <div
             style={{
@@ -766,15 +944,15 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
             >
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
                 <span style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
-                  COMPLETED EXECUTIONS
+                  SLOT LIFECYCLE TODAY
                 </span>
                 <ArrowRight size={13} color="#4ade80" />
               </div>
-              <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#4ade80', margin: '0.25rem 0', fontFamily: 'monospace' }}>
-                {completedSlotsCount}
+              <div style={{ fontSize: '1.35rem', fontWeight: 900, color: '#4ade80', margin: '0.25rem 0', fontFamily: 'monospace' }}>
+                {slotLifecycle.dispatched_today ?? completedSlotsCount}/{slotLifecycle.configured_today ?? configuredSlots.length}
               </div>
-              <div style={{ fontSize: '0.64rem', color: '#888', fontWeight: 700 }}>
-                SLOTS EXECUTED TODAY
+              <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>
+                {slotLifecycle.fully_completed ?? 0} FULL · {slotLifecycle.awaiting_recovery ?? 0} RECOVERY · {slotLifecycle.remaining ?? 0} REMAINING
               </div>
             </button>
 
@@ -782,23 +960,27 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
               <div style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
                 NEXT SCHEDULED EXECUTION
               </div>
-              <div style={{ fontSize: '1.25rem', fontWeight: 900, color: '#60a5fa', margin: '0.25rem 0', fontFamily: 'monospace' }}>
+              <div style={{ fontSize: '0.92rem', fontWeight: 900, color: '#60a5fa', margin: '0.25rem 0', fontFamily: 'monospace' }}>
                 {nextRunLabel}
               </div>
               <div style={{ fontSize: '0.64rem', color: '#888', fontWeight: 700 }}>
-                {safeStatus.catchup_due_at ? 'CATCH-UP QUEUED' : 'IST SCHEDULE CLOCK'}
+                {safeStatus.catchup_due_at
+                  ? 'CATCH-UP QUEUED'
+                  : regularCountdownSecs !== null && config?.requested_enabled !== false
+                  ? formatCountdownReadable(regularCountdownSecs).toUpperCase()
+                  : 'IST SCHEDULE CLOCK'}
               </div>
             </div>
 
             <div style={CLICKABLE_CARD_STYLE}>
               <div style={{ fontSize: '0.64rem', color: '#777', fontWeight: 800, letterSpacing: '0.06em' }}>
-                DAILY RETRY BUDGET
+                DAILY RETRY &amp; QUEUE
               </div>
               <div style={{ fontSize: '1.5rem', fontWeight: 900, color: '#60a5fa', margin: '0.25rem 0', fontFamily: 'monospace' }}>
-                {retriesUsed} / {maxRetryBudget}
+                {recReconciliation.recovery_cycles_used ?? retriesUsed} / {recReconciliation.max_recovery_cycles ?? maxRetryBudget}
               </div>
-              <div style={{ fontSize: '0.64rem', color: '#888', fontWeight: 700 }}>
-                {safeStatus.pending_recovery_count ? `${safeStatus.pending_recovery_count} IN RECOVERY QUEUE` : 'PERSISTENT RECOVERY READY'}
+              <div style={{ fontSize: '0.62rem', color: '#888', fontWeight: 700 }}>
+                {`${recReconciliation.current_day_pending_devices ?? nextRecovery.pending_device_count ?? 0} TODAY PENDING · ${recReconciliation.historical_pending_queue_rows ?? 0} HISTORICAL (${recReconciliation.total_unresolved_queue_rows ?? safeStatus.pending_recovery_count ?? 0} TOTAL QUEUE)`}
               </div>
             </div>
           </div>
@@ -986,6 +1168,116 @@ function HostelAutomationStatusPanel({ telemetry, config }) {
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {/* Expandable Reconciled Recovery Queue & Device Breakdown */}
+          {recoveryQueueDetails.length > 0 && (
+            <div data-testid="recovery-queue-breakdown" style={{ borderTop: '1px solid #222', paddingTop: '1.1rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <div>
+                  <span style={{ fontSize: '0.72rem', fontWeight: 900, color: '#fff', textTransform: 'uppercase', letterSpacing: '0.07em' }}>
+                    RECOVERY QUEUE BREAKDOWN ({recReconciliation.current_day_pending_devices ?? 0} TODAY DEV · {recReconciliation.historical_pending_queue_rows ?? 0} HISTORICAL · {recoveryQueueDetails.length} TOTAL)
+                  </span>
+                  <div style={{ fontSize: '0.66rem', color: '#888', marginTop: '0.15rem', fontFamily: 'monospace' }}>
+                    Cycles Used Today: {recReconciliation.recovery_cycles_used ?? retriesUsed}/{recReconciliation.max_recovery_cycles ?? maxRetryBudget} · Cumulative Device Attempts: {recReconciliation.cumulative_device_retry_attempts_today ?? 0} today / {recReconciliation.cumulative_device_retry_attempts_all ?? 0} all
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
+                  {[
+                    { id: 'all', label: `All (${recoveryQueueDetails.length})` },
+                    { id: 'current_day', label: `Current Day (${recoveryQueueDetails.filter((x) => x.scope_kind === 'CURRENT_DAY').length})` },
+                    { id: 'historical', label: `Historical (${recoveryQueueDetails.filter((x) => x.scope_kind === 'HISTORICAL').length})` },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setQueueFilter(f.id)}
+                      style={{
+                        padding: '0.25rem 0.55rem',
+                        fontSize: '0.62rem',
+                        fontWeight: 800,
+                        borderRadius: '2px',
+                        cursor: 'pointer',
+                        background: queueFilter === f.id ? '#fff' : '#0a0a0a',
+                        color: queueFilter === f.id ? '#000' : '#aaa',
+                        border: queueFilter === f.id ? '1px solid #fff' : '1px solid #2a2a2a',
+                      }}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setShowQueueDetails((v) => !v)}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.25rem',
+                      padding: '0.25rem 0.55rem',
+                      fontSize: '0.62rem',
+                      fontWeight: 800,
+                      borderRadius: '2px',
+                      cursor: 'pointer',
+                      background: '#161616',
+                      color: '#ddd',
+                      border: '1px solid #333',
+                    }}
+                  >
+                    {showQueueDetails ? 'Hide' : 'Show'}
+                    {showQueueDetails ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                  </button>
+                </div>
+              </div>
+
+              {showQueueDetails && (
+                <div style={{ background: '#0a0a0a', border: '1px solid #222', borderRadius: '2px', overflowX: 'auto' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.69rem' }}>
+                    <thead>
+                      <tr style={{ background: '#111', borderBottom: '1px solid #282828', color: '#777', fontSize: '0.58rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                        <th style={{ padding: '0.55rem 0.5rem' }}>Device / Group</th>
+                        <th style={{ padding: '0.55rem 0.5rem' }}>Date / Slot</th>
+                        <th style={{ padding: '0.55rem 0.5rem' }}>Classification</th>
+                        <th style={{ padding: '0.55rem 0.5rem' }}>Attempts</th>
+                        <th style={{ padding: '0.55rem 0.5rem' }}>Last / Next Retry</th>
+                        <th style={{ padding: '0.55rem 0.5rem' }}>Failure Reason &amp; Remediation</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredRecoveryQueue.map((item) => (
+                        <tr key={item.recovery_id} style={{ borderBottom: '1px solid #1b1b1b' }}>
+                          <td style={{ padding: '0.55rem 0.5rem', fontFamily: 'monospace' }}>
+                            <div style={{ fontWeight: 900, color: '#fff' }}>{item.device_name}</div>
+                            <div style={{ fontSize: '0.61rem', color: '#888' }}>{item.hostel_group || '—'}</div>
+                          </td>
+                          <td style={{ padding: '0.55rem 0.5rem', fontFamily: 'monospace', whiteSpace: 'nowrap' }}>
+                            <div style={{ color: '#e5e7eb', fontWeight: 700 }}>{item.target_date}</div>
+                            <div style={{ fontSize: '0.6rem', color: item.scope_kind === 'CURRENT_DAY' ? '#60a5fa' : '#fbbf24' }}>
+                              {item.scope_kind === 'CURRENT_DAY' ? 'CURRENT DAY' : 'HISTORICAL'}
+                              {item.original_scheduled_slot ? ` · ${formatHhmmAmPm(item.original_scheduled_slot)}` : ''}
+                            </div>
+                          </td>
+                          <td style={{ padding: '0.55rem 0.5rem' }}>
+                            <StatusPill status={item.retry_eligibility || item.failure_classification} />
+                          </td>
+                          <td style={{ padding: '0.55rem 0.5rem', fontFamily: 'monospace', color: '#d1d5db' }}>
+                            {item.attempt_count}/{item.max_attempts}
+                            <div style={{ fontSize: '0.59rem', color: '#888' }}>{item.remaining_attempts} left</div>
+                          </td>
+                          <td style={{ padding: '0.55rem 0.5rem', fontFamily: 'monospace', fontSize: '0.62rem', color: '#aaa' }}>
+                            <div>Last: {item.last_attempt_at ? formatIstAmPm(item.last_attempt_at) : 'Pending'}</div>
+                            <div>Next: {item.next_retry_at ? formatIstAmPm(item.next_retry_at) : '—'}</div>
+                          </td>
+                          <td style={{ padding: '0.55rem 0.5rem', color: '#d4d4d4', fontSize: '0.64rem' }}>
+                            <div>{item.failure_reason}</div>
+                            <div style={{ fontSize: '0.6rem', color: '#9ca3af', marginTop: '0.15rem' }}>{item.remediation_hint}</div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
         </div>

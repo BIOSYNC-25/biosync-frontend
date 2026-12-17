@@ -91,10 +91,14 @@ export function createHoiAcademicApiClient({ getToken, refreshSession, onSession
     const timer = setTimeout(() => controller.abort(), options.timeoutMs || timeoutMs);
 
     try {
+      const useCookieCreds =
+        String(import.meta.env?.VITE_HOI_COOKIE_REFRESH_ENABLED || '').trim().toLowerCase() === 'true' &&
+        endpoint.startsWith('/api/hoi/v1/auth/');
       const res = await fetch(url, {
         method,
         headers,
         body: options.body,
+        ...(useCookieCreds ? { credentials: 'include' } : {}),
         cache: 'no-store',
         signal: controller.signal,
       });
